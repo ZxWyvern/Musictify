@@ -12,10 +12,14 @@ use std::time::SystemTime;
 use iced::Color;
 use serde::{Deserialize, Serialize};
 
+use crate::net::is_symlink_or_reparse;
 use crate::theme::parse_hex_rgb;
 
 /// Default path watched for live theme overrides.
 pub const DEFAULT_THEME_FILE: &str = "rustune_theme.json";
+
+/// Maximum file size accepted for `rustune_theme.json`.
+const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Serializable theme override tokens loaded from disk during hot reload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -79,15 +83,12 @@ pub struct Palette {
     pub stage_bg: Color,
     pub perf_bg: Color,
     pub border_subtle: Color,
-    pub border_hairline: Color,
     pub text_primary: Color,
     pub text_secondary: Color,
     pub text_tertiary: Color,
     pub accent: Color,
     pub accent_hover: Color,
     pub accent_ink: Color,
-    pub accent_wash: Color,
-    pub accent_border: Color,
     pub radius_panel: f32,
     pub radius_surface: f32,
     pub radius_control: f32,
@@ -126,7 +127,7 @@ impl Palette {
         let sleeve_palette = if o.sleeve_palette.is_empty() {
             ThemeOverrides::default().sleeve_palette
         } else {
-            o.sleeve_palette.clone()
+            o.sleeve_palette.iter().take(64).cloned().collect()
         };
 
         Self {
@@ -135,15 +136,12 @@ impl Palette {
             stage_bg,
             perf_bg: color_from_hex(&o.perf_bg_hex, (13, 13, 17)),
             border_subtle: Color::from_rgba(1.0, 1.0, 1.0, border_alpha),
-            border_hairline: Color::from_rgba(1.0, 1.0, 1.0, (border_alpha * 0.7).clamp(0.0, 1.0)),
             text_primary: color_from_hex(&o.text_primary_hex, (236, 234, 228)),
             text_secondary: color_from_hex(&o.text_secondary_hex, (161, 159, 168)),
             text_tertiary: color_from_hex(&o.text_tertiary_hex, (140, 137, 148)),
             accent,
             accent_hover: color_from_hex(&o.accent_hover_hex, (224, 196, 152)),
             accent_ink: color_from_hex(&o.accent_ink_hex, (20, 18, 15)),
-            accent_wash: Color::from_rgba(accent.r, accent.g, accent.b, 0.12),
-            accent_border: Color::from_rgba(accent.r, accent.g, accent.b, 0.30),
             radius_panel: clamp_radius(o.radius_panel, 28.0, 12.0),
             radius_surface: clamp_radius(o.radius_surface, 24.0, 8.0),
             radius_control: clamp_radius(o.radius_control, 20.0, 6.0),
@@ -190,7 +188,13 @@ impl ThemeWatcher {
     /// Writes the default theme JSON if the file does not already exist.
     ///
     /// Returns `Ok(true)` if a new file was created, `Ok(false)` if one already existed.
+    ///
+    /// # Errors
+    /// Returns an error if the target path is a symlink or writing the template fails.
     pub fn ensure_template_file(&self) -> Result<bool, String> {
+        if is_symlink_or_reparse(&self.path) {
+            return Err("Refusing to write theme template to symlink path.".to_string());
+        }
         if self.path.exists() {
             return Ok(false);
         }
@@ -203,6 +207,9 @@ impl ThemeWatcher {
 
     /// Checks whether the theme file changed and parses it if so.
     pub fn poll(&mut self) -> ReloadOutcome {
+        if is_symlink_or_reparse(&self.path) {
+            return ReloadOutcome::Error("Refusing to load symlink theme file.".to_string());
+        }
         let meta = match fs::metadata(&self.path) {
             Ok(meta) => meta,
             Err(_) => {
@@ -219,6 +226,10 @@ impl ThemeWatcher {
         }
         self.last_modified = modified;
         self.last_len = len;
+
+        if meta.len() > MAX_THEME_FILE_BYTES {
+            return ReloadOutcome::Error("Theme file exceeds 1 MiB limit.".to_string());
+        }
 
         let raw = match fs::read_to_string(&self.path) {
             Ok(s) => s,

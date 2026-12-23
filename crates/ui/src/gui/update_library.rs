@@ -12,8 +12,10 @@ use rustune_library::{
 };
 
 use crate::gui_helpers::now_epoch_ms;
+use crate::net::is_symlink_or_reparse;
 use crate::settings;
 
+use super::state::load_all_tracks;
 use super::{Message, RustuneApp, View};
 
 impl RustuneApp {
@@ -40,7 +42,7 @@ impl RustuneApp {
                             self.scan_root = path.to_string_lossy().into_owned();
                             self.remember_library_root(&path);
                             self.persist_settings();
-                            self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                            self.tracks = load_all_tracks(&self.db);
                             self.sync_library_cache(&self.tracks.clone());
                             self.refresh_cached_lyrics_ids();
                             self.refresh_search();
@@ -204,7 +206,7 @@ impl RustuneApp {
                         }
                     }
                 }
-                self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                self.tracks = load_all_tracks(&self.db);
                 self.sync_library_cache(&self.tracks.clone());
                 self.refresh_search();
                 self.status_message = format!(
@@ -227,6 +229,10 @@ impl RustuneApp {
                 };
                 let pl_tracks = self.tracks_for_playlist(&pl.id);
                 let content = export_m3u8(&pl.name, &pl_tracks);
+                if is_symlink_or_reparse(&out_path) {
+                    self.status_message = "Refusing to overwrite symlink file.".to_string();
+                    return Task::none();
+                }
                 match std::fs::write(&out_path, content) {
                     Ok(()) => {
                         self.status_message = format!(
@@ -308,7 +314,7 @@ impl RustuneApp {
                     Ok((manifest, _, restored_path)) => {
                         if let Ok(new_db) = LibraryDb::open(&restored_path) {
                             self.db = new_db;
-                            self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                            self.tracks = load_all_tracks(&self.db);
                             self.playlists = self.db.list_playlists().unwrap_or_default();
                             self.sync_library_cache(&self.tracks.clone());
                             self.refresh_cached_lyrics_ids();
@@ -399,6 +405,8 @@ impl RustuneApp {
                         self.cached_lyrics_track_ids.remove(&track_id);
                         self.lyrics_fetching_track_ids.remove(&track_id);
                         self.failed_lyrics_track_ids.remove(&track_id);
+                        self.remove_cached_ambient_color(&track_id);
+                        self.selected_tag_track_ids.remove(&track_id);
                         self.library_tracks_by_id.remove(&track_id);
                         self.rebuild_group_counts();
                         self.invalidate_stats_cache();

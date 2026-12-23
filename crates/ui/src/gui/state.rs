@@ -1,6 +1,6 @@
 //! Application state struct, initialization, and pure state accessors.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -25,6 +25,32 @@ use crate::updater::AppUpdateInfo;
 use super::{LibraryFilter, View};
 
 pub(super) type GroupCounts = Vec<(String, usize)>;
+
+const TRACK_PAGE_SIZE: usize = 500;
+const MAX_LOADED_TRACKS: usize = 100_000;
+const MAX_AMBIENT_CACHE_ENTRIES: usize = 512;
+const MAX_IMPORT_LOG_ENTRIES: usize = 50;
+const MAX_FAILED_LYRICS_ENTRIES: usize = 2048;
+
+/// Loads all tracks from `db` using paginated queries so libraries exceeding
+/// 500 tracks are never silently truncated.
+pub(super) fn load_all_tracks(db: &LibraryDb) -> Vec<Track> {
+    let mut all = Vec::new();
+    let mut offset = 0usize;
+    while all.len() < MAX_LOADED_TRACKS {
+        let limit = TRACK_PAGE_SIZE.min(MAX_LOADED_TRACKS - all.len());
+        let Ok(page) = db.list_tracks(offset, limit) else {
+            break;
+        };
+        let count = page.len();
+        all.extend(page);
+        if count < limit {
+            break;
+        }
+        offset = offset.saturating_add(count);
+    }
+    all
+}
 
 /// Cached/fetch status of lyrics for a track row badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +90,7 @@ pub struct RustuneApp {
     pub(super) last_fps: Option<f32>,
     pub(super) ambient_bg: AmbientBackground,
     pub(super) ambient_color_cache: HashMap<String, String>,
+    pub(super) ambient_color_order: VecDeque<String>,
     pub(super) replay_gain_enabled: bool,
     pub(super) consent_accepted: bool,
     pub(super) repeat_mode: RepeatMode,
@@ -209,9 +236,7 @@ impl RustuneApp {
             }
         }
 
-        let tracks: Vec<Track> = db
-            .list_tracks(0, 500)
-            .unwrap_or_default()
+        let tracks: Vec<Track> = load_all_tracks(&db)
             .into_iter()
             .filter(|t| !t.id.starts_with("demo-"))
             .collect();
@@ -309,6 +334,7 @@ impl RustuneApp {
             last_fps: None,
             ambient_bg,
             ambient_color_cache: HashMap::new(),
+            ambient_color_order: VecDeque::new(),
             replay_gain_enabled: app_settings.replay_gain_enabled,
             consent_accepted: app_settings.consent_accepted,
             repeat_mode: RepeatMode::Off,
@@ -553,6 +579,40 @@ impl RustuneApp {
         }
     }
 
+    pub(super) fn push_import_log(&mut self, entry: String) {
+        self.import_log.insert(0, entry);
+        self.import_log.truncate(MAX_IMPORT_LOG_ENTRIES);
+    }
+
+    pub(super) fn cache_ambient_color(&mut self, track_id: String, hex: String) {
+        if !self.ambient_color_cache.contains_key(&track_id) {
+            while self.ambient_color_cache.len() >= MAX_AMBIENT_CACHE_ENTRIES {
+                let Some(oldest) = self.ambient_color_order.pop_front() else {
+                    self.ambient_color_cache.clear();
+                    break;
+                };
+                self.ambient_color_cache.remove(&oldest);
+            }
+            self.ambient_color_order.push_back(track_id.clone());
+        }
+        self.ambient_color_cache.insert(track_id, hex);
+    }
+
+    pub(super) fn remove_cached_ambient_color(&mut self, track_id: &str) {
+        if self.ambient_color_cache.remove(track_id).is_some() {
+            self.ambient_color_order.retain(|id| id != track_id);
+        }
+    }
+
+    pub(super) fn record_failed_lyrics(&mut self, track_id: String) {
+        if !self.failed_lyrics_track_ids.contains(&track_id)
+            && self.failed_lyrics_track_ids.len() >= MAX_FAILED_LYRICS_ENTRIES
+        {
+            self.failed_lyrics_track_ids.clear();
+        }
+        self.failed_lyrics_track_ids.insert(track_id);
+    }
+
     pub(super) fn remap_index_after_move(&self, from: usize, to: usize) -> Option<usize> {
         self.current_index.map(|cur| {
             if cur == from {
@@ -630,5 +690,30 @@ mod tests {
             resolve_track_lyrics_status("t1", &cached, &fetching, &failed),
             TrackLyricsStatus::Fetching
         );
+    }
+
+    #[test]
+    fn load_all_tracks_pages_beyond_500_tracks() {
+        let db = LibraryDb::open_in_memory().expect("open in-memory db");
+        for idx in 0..525 {
+            let track = Track {
+                id: format!("t-{idx:04}"),
+                title: format!("Song {idx:04}"),
+                artist: "Artist".to_string(),
+                artists: vec!["Artist".to_string()],
+                album: None,
+                genre: None,
+                file_path: format!("song-{idx:04}.mp3"),
+                duration_ms: 180_000,
+                file_size_bytes: 0,
+                modified_at_ms: 0,
+                format: "mp3".to_string(),
+                content_hash: None,
+                added_at_ms: 0,
+            };
+            db.upsert_track(&track).expect("insert track");
+        }
+        let loaded = load_all_tracks(&db);
+        assert_eq!(loaded.len(), 525);
     }
 }

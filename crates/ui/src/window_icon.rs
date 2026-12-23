@@ -11,35 +11,8 @@ pub fn taskbar_icon() -> Option<Icon> {
 }
 
 fn decode_icon(bytes: &[u8]) -> Option<Icon> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0u8; reader.output_buffer_size()];
-    let frame = reader.next_frame(&mut buffer).ok()?;
-    let pixels = &buffer[..frame.buffer_size()];
-
-    let mut rgba = Vec::with_capacity((frame.width * frame.height * 4) as usize);
-    match frame.color_type {
-        png::ColorType::Rgba => rgba.extend_from_slice(pixels),
-        png::ColorType::Rgb => {
-            for pixel in pixels.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], u8::MAX]);
-            }
-        }
-        png::ColorType::GrayscaleAlpha => {
-            for pixel in pixels.as_chunks::<2>().0 {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
-            }
-        }
-        png::ColorType::Grayscale => {
-            for &gray in pixels {
-                rgba.extend_from_slice(&[gray, gray, gray, u8::MAX]);
-            }
-        }
-        png::ColorType::Indexed => return None,
-    }
-
-    iced::window::icon::from_rgba(rgba, frame.width, frame.height).ok()
+    let (rgba, width, height) = crate::theme::decode_png_rgba(bytes, 1024, 16 * 1024 * 1024)?;
+    iced::window::icon::from_rgba(rgba, width, height).ok()
 }
 
 #[cfg(test)]

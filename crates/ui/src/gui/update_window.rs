@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 
-use iced::{window, Task};
+use iced::{window, Size, Task};
 
-use crate::gui_helpers::{now_epoch_ms, record_frame_interval};
+use crate::gui_helpers::{
+    now_epoch_ms, record_frame_interval, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
 use crate::hot_reload::{ReloadOutcome, DEFAULT_THEME_FILE};
 use crate::installer::{self, InstallOptions, UninstallOptions};
 use crate::recap;
@@ -32,7 +34,16 @@ impl RustuneApp {
                 return window::oldest().and_then(move |id| window::drag_resize(id, direction));
             }
             Message::WindowResized(size) => {
-                self.window_size = size;
+                if size.width.is_finite()
+                    && size.height.is_finite()
+                    && size.width > 0.0
+                    && size.height > 0.0
+                {
+                    self.window_size = Size::new(
+                        size.width.max(MIN_WINDOW_WIDTH),
+                        size.height.max(MIN_WINDOW_HEIGHT),
+                    );
+                }
             }
             Message::WindowOpened(id) => {
                 let enabled = !self.performance_mode;

@@ -13,7 +13,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 
 use rustune_downloader::{
@@ -21,8 +21,15 @@ use rustune_downloader::{
 };
 
 use crate::import_progress::{ImportProgressHandle, PROGRESS_PREFIX, PROGRESS_TEMPLATE};
+use crate::net::{base_https_curl_args, is_symlink_or_reparse, quiet_command, run_curl_bounded};
 
 pub use crate::settings::DEFAULT_DOWNLOAD_DIR;
+
+/// Maximum bytes downloaded in memory for `yt-dlp` checksums or sidecar binary.
+const MAX_SIDECAR_FETCH_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum line length buffered from `yt-dlp` stdout/stderr.
+const MAX_IMPORT_LINE_BYTES: usize = 1024 * 1024;
 
 /// Local sidecar directory checked before `PATH`.
 pub const LOCAL_BIN_DIR: &str = "rustune_bin";
@@ -84,26 +91,6 @@ pub fn is_playlist_url(raw_url: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Windows process creation flag that prevents console child processes
-/// (`yt-dlp.exe`, `curl.exe`) from flashing a `cmd` window in the GUI.
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Creates a child command without opening a console window on Windows.
-#[cfg(windows)]
-fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-/// Creates a child command without opening a console window on Windows.
-#[cfg(not(windows))]
-fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    Command::new(program)
-}
-
 /// Locates a user-installed or auto-downloaded `yt-dlp` executable without a shell,
 /// checking `bin_dir` before `PATH`.
 pub fn find_yt_dlp_in(bin_dir: &Path) -> Option<PathBuf> {
@@ -144,38 +131,18 @@ pub fn get_yt_dlp_version(binary: &Path) -> Option<String> {
 }
 
 /// Fetches a URL's raw bytes using the OS `curl` executable via argv (no shell).
-fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let output = quiet_command(curl_bin)
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--max-time",
-            "120",
-            "--",
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("Could not run {curl_bin}: {e}"))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let msg = err.lines().last().unwrap_or("download failed").trim();
-        return Err(format!("HTTPS fetch failed: {msg}"));
-    }
-    Ok(output.stdout)
+fn fetch_https_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut args = base_https_curl_args(120, max_bytes);
+    args.extend(["--".to_string(), url.to_string()]);
+    run_curl_bounded(&args, max_bytes)
 }
 
 /// Downloads, verifies against `SHA2-256SUMS`, and installs (or updates)
 /// `yt-dlp` inside `bin_dir` using [`SidecarManager`].
+///
+/// # Errors
+/// Returns an error if Offline Strict mode is enabled, consent has not been
+/// accepted, downloading or SHA-256 verification fails, or installing fails.
 pub fn install_or_update_yt_dlp_in(
     bin_dir: &Path,
     offline_strict: bool,
@@ -191,14 +158,14 @@ pub fn install_or_update_yt_dlp_in(
         .download_url()
         .map_err(|e| format!("Sidecar download blocked: {e}"))?;
 
-    let sums_bytes = fetch_https_bytes(&sums_url)?;
+    let sums_bytes = fetch_https_bytes(&sums_url, 1024 * 1024)?;
     let sums_text = String::from_utf8(sums_bytes)
         .map_err(|_| "Official SHA2-256SUMS was not valid UTF-8.".to_string())?;
     let asset = platform_asset_name();
     let expected_sha256 = parse_sha256_sum_for_asset(&sums_text, asset)
         .map_err(|e| format!("Could not read checksum for {asset}: {e}"))?;
 
-    let binary_bytes = fetch_https_bytes(&bin_url)?;
+    let binary_bytes = fetch_https_bytes(&bin_url, MAX_SIDECAR_FETCH_BYTES)?;
     let installed_path = manager
         .install_verified_binary(&binary_bytes, &expected_sha256)
         .map_err(|e| format!("Verification or install failed: {e}"))?;
@@ -214,6 +181,10 @@ pub fn install_or_update_yt_dlp_in(
 
 /// Downloads, verifies against `SHA2-256SUMS`, and installs (or updates)
 /// `yt-dlp` inside [`LOCAL_BIN_DIR`] using [`SidecarManager`].
+///
+/// # Errors
+/// Returns an error if Offline Strict mode is enabled, consent has not been
+/// accepted, or downloading/verifying `yt-dlp` fails.
 pub fn install_or_update_yt_dlp(
     offline_strict: bool,
     consent_accepted: bool,
@@ -269,8 +240,12 @@ pub fn build_import_args(validated_url: &str, output_dir: &Path, playlist: bool)
 
 /// Copies a manually provided local audio file into `dest_dir` as a fallback
 /// when a YouTube download fails or is blocked (`F-16`).
+///
+/// # Errors
+/// Returns an error if `source_path` does not exist, is a symlink, has an
+/// unsupported extension, or copying into `dest_dir` fails.
 pub fn manual_import_audio_file(source_path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
-    if !source_path.is_file() {
+    if is_symlink_or_reparse(source_path) || !source_path.is_file() {
         return Err(format!("File not found: {}", source_path.display()));
     }
     let ext = source_path
@@ -283,12 +258,28 @@ pub fn manual_import_audio_file(source_path: &Path, dest_dir: &Path) -> Result<P
             "Unsupported audio format '.{ext}' (supported: mp3, flac, opus, m4a, ogg)."
         ));
     }
+    if is_symlink_or_reparse(dest_dir) {
+        return Err(format!(
+            "Refusing to import into symlink directory: {}",
+            dest_dir.display()
+        ));
+    }
     fs::create_dir_all(dest_dir).map_err(|err| format!("Could not create target folder: {err}"))?;
     let file_name = source_path
         .file_name()
         .ok_or_else(|| "Invalid source filename.".to_string())?;
     let dest_path = dest_dir.join(file_name);
-    if source_path != dest_path {
+    if is_symlink_or_reparse(&dest_path) {
+        return Err(format!(
+            "Refusing to overwrite symlink {}",
+            dest_path.display()
+        ));
+    }
+    let same_file = match (fs::canonicalize(source_path), fs::canonicalize(&dest_path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => source_path == dest_path,
+    };
+    if !same_file {
         fs::copy(source_path, &dest_path)
             .map_err(|err| format!("Could not copy {}: {err}", source_path.display()))?;
     }
@@ -297,6 +288,10 @@ pub fn manual_import_audio_file(source_path: &Path, dest_dir: &Path) -> Result<P
 
 /// Runs `yt-dlp` synchronously on a background worker thread, streaming
 /// per-song progress into `progress`.
+///
+/// # Errors
+/// Returns an error if `raw_url` fails YouTube allowlist validation, `yt-dlp`
+/// fails to launch, or no tracks are downloaded.
 pub fn run_import(
     binary: PathBuf,
     raw_url: String,
@@ -309,6 +304,10 @@ pub fn run_import(
 
 /// Runs `yt-dlp` with an optional ephemeral Netscape cookie file for
 /// experimental YouTube Music playlist sync (`F-17`/`F-18`).
+///
+/// # Errors
+/// Returns an error if `raw_url` fails validation, `output_dir` cannot be
+/// created, `yt-dlp` fails to run, or zero tracks succeed.
 pub fn run_import_with_cookies(
     binary: PathBuf,
     raw_url: String,
@@ -370,7 +369,10 @@ pub fn run_import_with_cookies(
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
+            match (&mut reader)
+                .take(MAX_IMPORT_LINE_BYTES as u64)
+                .read_until(b'\n', &mut buf)
+            {
                 Ok(0) => break,
                 Ok(_) => {
                     let text = String::from_utf8_lossy(&buf);
@@ -481,7 +483,10 @@ fn read_stderr_loop<R: Read>(
     let mut last_line = None;
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
+        match (&mut reader)
+            .take(MAX_IMPORT_LINE_BYTES as u64)
+            .read_until(b'\n', &mut buf)
+        {
             Ok(0) => break,
             Ok(_) => {
                 let text = String::from_utf8_lossy(&buf);

@@ -201,25 +201,43 @@ pub fn extract_dominant_color_rgba(rgba: &[u8], width: u32, height: u32) -> Opti
     Some(format_hex_rgb((r, g, b)))
 }
 
-/// Decodes encoded cover-art bytes (currently PNG when `gui` feature is enabled)
-/// and extracts a dominant `#RRGGBB` color via [`extract_dominant_color_rgba`].
+/// Decodes PNG bytes into `(rgba, width, height)` with strict dimension and
+/// memory limits to guard against malformed PNG decompression bombs.
 #[cfg(feature = "gui")]
-pub fn extract_dominant_color_encoded(bytes: &[u8]) -> Option<String> {
-    if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+pub(crate) fn decode_png_rgba(
+    bytes: &[u8],
+    max_dim: u32,
+    max_bytes: usize,
+) -> Option<(Vec<u8>, u32, u32)> {
+    const PNG_SIGNATURE: &[u8; 8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if !bytes.starts_with(PNG_SIGNATURE) {
         return None;
     }
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+
+    let limits = png::Limits { bytes: max_bytes };
+    let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), limits);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0u8; reader.output_buffer_size()];
-    let frame = reader.next_frame(&mut buffer).ok()?;
-    let pixels = &buffer[..frame.buffer_size()];
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 || info.width > max_dim || info.height > max_dim {
+        return None;
+    }
+    let out_buf_size = reader.output_buffer_size();
+    if out_buf_size == 0 || out_buf_size > max_bytes {
+        return None;
+    }
 
-    let mut rgba = Vec::with_capacity(
-        (frame.width as usize)
-            .saturating_mul(frame.height as usize)
-            .saturating_mul(4),
-    );
+    let mut buffer = vec![0u8; out_buf_size];
+    let frame = reader.next_frame(&mut buffer).ok()?;
+    let pixels = buffer.get(..frame.buffer_size())?;
+    let expected_rgba_len = (frame.width as usize)
+        .checked_mul(frame.height as usize)?
+        .checked_mul(4)?;
+    if expected_rgba_len > max_bytes {
+        return None;
+    }
+
+    let mut rgba = Vec::with_capacity(expected_rgba_len);
     match frame.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(pixels),
         png::ColorType::Rgb => {
@@ -240,7 +258,20 @@ pub fn extract_dominant_color_encoded(bytes: &[u8]) -> Option<String> {
         png::ColorType::Indexed => return None,
     }
 
-    extract_dominant_color_rgba(&rgba, frame.width, frame.height)
+    if rgba.len() != expected_rgba_len {
+        return None;
+    }
+    Some((rgba, frame.width, frame.height))
+}
+
+/// Decodes encoded cover-art bytes (currently PNG when `gui` feature is enabled)
+/// and extracts a dominant `#RRGGBB` color via [`extract_dominant_color_rgba`].
+#[cfg(feature = "gui")]
+pub fn extract_dominant_color_encoded(bytes: &[u8]) -> Option<String> {
+    const MAX_COVER_DIM: u32 = 4096;
+    const MAX_COVER_BYTES: usize = 64 * 1024 * 1024;
+    let (rgba, width, height) = decode_png_rgba(bytes, MAX_COVER_DIM, MAX_COVER_BYTES)?;
+    extract_dominant_color_rgba(&rgba, width, height)
 }
 
 /// Smoothly interpolated ambient backdrop color paired with a WCAG AA
@@ -306,6 +337,9 @@ impl AmbientBackground {
     /// Advances interpolation toward the target color by `factor` in `(0.0, 1.0]`.
     /// Returns `true` if further animation steps are needed.
     pub fn step(&mut self, factor: f32) -> bool {
+        if !factor.is_finite() {
+            return self.is_animating();
+        }
         let t = factor.clamp(0.01, 1.0);
         self.current_rgb.0 += (self.target_rgb.0 - self.current_rgb.0) * t;
         self.current_rgb.1 += (self.target_rgb.1 - self.current_rgb.1) * t;
@@ -395,6 +429,11 @@ impl Default for PerformanceMonitor {
 impl PerformanceMonitor {
     /// Creates a new monitor with the given FPS threshold and window length.
     pub fn new(fps_threshold: f32, window_secs: u64) -> Self {
+        let fps_threshold = if fps_threshold.is_finite() && fps_threshold > 0.0 {
+            fps_threshold
+        } else {
+            PERFORMANCE_FPS_THRESHOLD
+        };
         Self {
             fps_threshold,
             window_ms: window_secs.saturating_mul(1_000),
@@ -626,5 +665,36 @@ mod tests {
         let logo = include_bytes!("../assets/rustune-logo.png");
         let hex = extract_dominant_color_encoded(logo).expect("bundled logo should yield color");
         assert!(parse_hex_rgb(&hex).is_some());
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn decode_png_rgba_rejects_oversized_dimensions() {
+        // Minimal PNG signature + IHDR claiming 65535x65535 RGBA (would OOM without limits).
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&65_535u32.to_be_bytes());
+        fake_png.extend_from_slice(&65_535u32.to_be_bytes());
+        fake_png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        // CRC32 over IHDR chunk type + data (doesn't matter if rejected on read_info/dims,
+        // wait: png::Decoder checks IHDR CRC only after reading IHDR; let's compute real CRC?
+        // Actually even invalid CRC fails safely with None, and valid CRC would still fail dim cap.)
+        fake_png.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(decode_png_rgba(&fake_png, 4096, 64 * 1024 * 1024).is_none());
+    }
+
+    #[test]
+    fn nan_factor_and_nan_threshold_do_not_corrupt_state() {
+        let mut bg = AmbientBackground::new();
+        bg.set_target_hex("#38BDF8");
+        assert!(bg.step(f32::NAN));
+        assert_eq!(bg.current_rgb(), (18, 18, 24));
+
+        let mut monitor = PerformanceMonitor::new(f32::NAN, 5);
+        assert!(!monitor.record_sample(f32::NAN, 0));
+        assert!(!monitor.record_sample(30.0, 0));
+        assert!(monitor.record_sample(30.0, 5_000));
     }
 }

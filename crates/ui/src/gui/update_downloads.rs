@@ -1,6 +1,8 @@
 //! Update handlers for YouTube downloader, persistent queue, manual import, and YT Music sync.
 
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use iced::Task;
 use rustune_core::{DownloadItem, DownloadStatus, Playlist, PlaylistSource};
@@ -14,7 +16,62 @@ use crate::import_progress::ImportProgressHandle;
 use crate::importer;
 use crate::settings;
 
+use super::state::load_all_tracks;
 use super::{Message, RustuneApp};
+
+struct EphemeralCookieFile {
+    path: PathBuf,
+}
+
+impl EphemeralCookieFile {
+    fn create(private_dir: &Path, cookies: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(private_dir)
+            .map_err(|e| format!("Failed to prepare private cookie directory: {e}"))?;
+        let pid = std::process::id();
+        let ts = now_epoch_ms();
+        for attempt in 0..16u32 {
+            let candidate = private_dir.join(format!(".rustune-ytm-{pid}-{ts}-{attempt}.tmp"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(mut file) => {
+                    if let Err(err) = file
+                        .write_all(cookies.as_bytes())
+                        .and_then(|()| file.flush())
+                    {
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(format!("Failed to stage session cookie: {err}"));
+                    }
+                    return Ok(Self { path: candidate });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("Failed to stage session cookie: {err}")),
+            }
+        }
+        Err("Failed to allocate unique temporary cookie file.".to_string())
+    }
+}
+
+impl Drop for EphemeralCookieFile {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+            if meta.is_file() {
+                let len = meta.len().min(1024 * 1024) as usize;
+                if let Ok(mut file) = OpenOptions::new().write(true).open(&self.path) {
+                    let zeros = vec![0u8; len];
+                    let _ = file.write_all(&zeros);
+                    let _ = file.flush();
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 impl RustuneApp {
     pub(super) fn handle_downloads_message(&mut self, message: Message) -> Task<Message> {
@@ -153,12 +210,12 @@ impl RustuneApp {
                             "{verb} verified yt-dlp{ver_txt} at {}.",
                             report.binary_path.display()
                         );
-                        self.import_log.insert(0, msg.clone());
+                        self.push_import_log(msg.clone());
                         self.url_validation_status = Some((true, msg.clone()));
                         self.status_message = msg;
                     }
                     Err(err) => {
-                        self.import_log.insert(0, err.clone());
+                        self.push_import_log(err.clone());
                         self.url_validation_status = Some((false, err.clone()));
                         self.status_message = err;
                     }
@@ -211,7 +268,7 @@ impl RustuneApp {
                 match importer::manual_import_audio_file(Path::new(&raw), &dest_dir) {
                     Ok(copied_path) => {
                         let _ = scan_directory(&self.db, &dest_dir);
-                        self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                        self.tracks = load_all_tracks(&self.db);
                         self.sync_library_cache(&self.tracks.clone());
                         self.refresh_search();
                         self.manual_import_path.clear();
@@ -426,7 +483,7 @@ impl RustuneApp {
                             self.tracks.iter().map(|t| t.id.clone()).collect();
                         let scan_msg = match scan_directory(&self.db, &report.output_dir) {
                             Ok(summary) => {
-                                let scanned = self.db.list_tracks(0, 500).unwrap_or_default();
+                                let scanned = load_all_tracks(&self.db);
                                 for mut track in scanned {
                                     let Some(audio_path) = settings::resolve_track_path(
                                         &track.file_path,
@@ -461,7 +518,7 @@ impl RustuneApp {
                                         }
                                     }
                                 }
-                                self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                                self.tracks = load_all_tracks(&self.db);
                                 self.sync_library_cache(&self.tracks.clone());
                                 self.refresh_search();
                                 if let Some(name) = report.playlist_name.clone() {
@@ -511,7 +568,7 @@ impl RustuneApp {
                         } else {
                             format!("{kind} imported. {scan_msg}")
                         };
-                        self.import_log.insert(0, line.clone());
+                        self.push_import_log(line.clone());
                         self.url_validation_status = Some((true, line.clone()));
                         self.status_message = line;
                         self.url_input.clear();
@@ -523,7 +580,7 @@ impl RustuneApp {
                                 self.import_items = handle.snapshot();
                             }
                         }
-                        self.import_log.insert(0, err.clone());
+                        self.push_import_log(err.clone());
                         self.url_validation_status = Some((false, err.clone()));
                         self.status_message = err;
                     }
@@ -568,7 +625,11 @@ impl RustuneApp {
                 }
             }
             Message::SyncYtMusicWithSession => {
-                if self.is_importing || self.offline_strict || !self.consent_accepted {
+                if self.is_importing
+                    || self.is_updating_yt_dlp
+                    || self.offline_strict
+                    || !self.consent_accepted
+                {
                     self.yt_music_sync_status = Some(
                         "Turn off Offline strict and accept notice before syncing.".to_string(),
                     );
@@ -607,6 +668,7 @@ impl RustuneApp {
                     .clone()
                     .or_else(|| importer::find_yt_dlp_in(&self.paths.bin_dir));
                 let bin_dir = self.paths.bin_dir.clone();
+                let data_dir = self.paths.data_dir.clone();
                 let progress = ImportProgressHandle::new();
                 self.import_progress = Some(progress.clone());
                 self.import_items.clear();
@@ -624,20 +686,15 @@ impl RustuneApp {
                                         .binary_path
                                 }
                             };
-                            let temp_cookie = std::env::temp_dir()
-                                .join(format!("rustune-ytm-{}.txt", now_epoch_ms()));
-                            std::fs::write(&temp_cookie, cookies)
-                                .map_err(|e| format!("Failed to stage session cookie: {e}"))?;
-                            let res = importer::run_import_with_cookies(
+                            let cookie_guard = EphemeralCookieFile::create(&data_dir, &cookies)?;
+                            importer::run_import_with_cookies(
                                 binary,
                                 raw_url,
                                 out_dir,
                                 pl_name,
-                                Some(&temp_cookie),
+                                Some(&cookie_guard.path),
                                 progress,
-                            );
-                            let _ = std::fs::remove_file(&temp_cookie);
-                            res
+                            )
                         })
                         .await
                         .unwrap_or_else(|e| Err(format!("Sync task failed: {e}")))

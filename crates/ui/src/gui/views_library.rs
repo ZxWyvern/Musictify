@@ -299,13 +299,13 @@ impl RustuneApp {
             let mut list = self.search_results.iter().take(150).enumerate().fold(
                 Column::new().spacing(2),
                 |col, (display_idx, track)| {
-                    let target_idx = self
-                        .tracks
-                        .iter()
-                        .position(|t| t.id == track.id)
-                        .unwrap_or(display_idx);
-                    let active = self.current_index == Some(target_idx);
-                    let tint = self.sleeve_color(target_idx);
+                    let target_idx = self.tracks.iter().position(|t| t.id == track.id);
+                    let active = target_idx.is_some_and(|idx| self.current_index == Some(idx));
+                    let tint = self.sleeve_color(target_idx.unwrap_or(display_idx));
+                    let on_play = match target_idx {
+                        Some(idx) => Message::PlayTrack(idx),
+                        None => Message::PlayLibraryTrack(track.id.clone()),
+                    };
                     let lyrics_status = self.track_lyrics_status(&track.id);
                     let dl_lyrics_btn = lyrics_download_button(p, &track.id, lyrics_status);
                     let fmt = if track.format.is_empty() {
@@ -353,7 +353,7 @@ impl RustuneApp {
                                 .width(Length::Fill)
                                 .padding([6, 10])
                                 .style(move |_, status| style::row_button(p, active, status))
-                                .on_press(Message::PlayTrack(target_idx)),
+                                .on_press(on_play),
                             dl_lyrics_btn,
                             delete_control(
                                 p,

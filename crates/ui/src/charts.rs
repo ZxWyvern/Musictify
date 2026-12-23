@@ -48,15 +48,17 @@ pub fn render_daily_trend_svg(daily_14d: &[DailyActivityBucket], accent_hex: &st
     };
     let max_min = minutes.iter().copied().fold(0.0_f64, f64::max).max(10.0);
     let count = minutes.len().max(2);
+    let peak_idx = minutes
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
 
     let mut line_pts = String::new();
     let mut area_pts = format!("{left:.1},{bottom:.1} ");
     let mut dots_svg = String::new();
-    let mut peak_idx = 0usize;
     for (i, &val) in minutes.iter().enumerate() {
-        if val > minutes[peak_idx] {
-            peak_idx = i;
-        }
         let x = left + (i as f64 / (count - 1) as f64) * plot_w;
         let y = bottom - (val / max_min).clamp(0.0, 1.0) * plot_h;
         let _ = write!(line_pts, "{x:.1},{y:.1} ");
@@ -192,6 +194,7 @@ pub fn render_hourly_clock_svg(
     let max_bar_r = 48.0_f64;
     let max_plays = hourly_plays.iter().copied().max().unwrap_or(0).max(1) as f64;
 
+    let valid_peak = peak_hour_utc.filter(|&h| h < 24);
     let mut spokes = String::new();
     for (hour, &plays) in hourly_plays.iter().enumerate() {
         let angle = (hour as f64 / 24.0) * 2.0 * PI - PI / 2.0;
@@ -205,7 +208,7 @@ pub fn render_hourly_clock_svg(
         let y1 = cy + inner_r * angle.sin();
         let x2 = cx + (inner_r + bar_len) * angle.cos();
         let y2 = cy + (inner_r + bar_len) * angle.sin();
-        let is_peak = peak_hour_utc == Some(hour) && plays > 0;
+        let is_peak = valid_peak == Some(hour) && plays > 0;
         let stroke = if is_peak {
             accent.as_str()
         } else if plays > 0 {
@@ -227,10 +230,10 @@ pub fn render_hourly_clock_svg(
         );
     }
 
-    let center_top = peak_hour_utc
+    let center_top = valid_peak
         .map(|h| format!("{h:02}:00"))
         .unwrap_or_else(|| "--:--".to_string());
-    let peak_plays = peak_hour_utc.map(|h| hourly_plays[h]).unwrap_or(0);
+    let peak_plays = valid_peak.map(|h| hourly_plays[h]).unwrap_or(0);
 
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" width="{size}" height="{size}">
@@ -267,13 +270,17 @@ pub fn render_donut_comparison_svg(
         .sum();
 
     let mut arcs = String::new();
-    if total > 0.0 {
+    if total.is_finite() && total > 0.0 {
         let mut offset = 0.0_f64;
         for seg in segments {
             if !seg.value.is_finite() || seg.value <= 0.0 {
                 continue;
             }
-            let dash = (seg.value / total) * circumference;
+            let frac = seg.value / total;
+            if !frac.is_finite() {
+                continue;
+            }
+            let dash = frac * circumference;
             let color = sanitize_hex(&seg.color_hex, "#1ED760");
             let gap = (circumference - dash).max(0.0);
             let _ = writeln!(
@@ -441,5 +448,30 @@ mod tests {
         let periods = render_period_comparison_svg(&summary, "bad-hex");
         assert!(periods.contains("15.0h"));
         assert!(periods.contains("150 plays"));
+    }
+
+    #[test]
+    fn charts_handle_out_of_range_peak_hour_and_non_finite_donut_values() {
+        let clock = render_hourly_clock_svg(&[0; 24], Some(99), "#1ED760");
+        assert!(clock.contains("--:--"));
+        assert!(clock.contains("0 plays peak"));
+
+        let donut = render_donut_comparison_svg(
+            &[
+                DonutSegment {
+                    label: "NaN".to_string(),
+                    value: f64::NAN,
+                    color_hex: "#1ED760".to_string(),
+                },
+                DonutSegment {
+                    label: "Inf".to_string(),
+                    value: f64::INFINITY,
+                    color_hex: "#FF6961".to_string(),
+                },
+            ],
+            "0%",
+            "Safe",
+        );
+        assert!(donut.starts_with("<svg ") && !donut.contains("NaN"));
     }
 }

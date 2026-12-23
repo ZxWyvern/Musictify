@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::net::is_symlink_or_reparse;
+
+/// Maximum settings file size accepted when loading `rustune_settings.json`.
+const MAX_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Default settings file created by the GUI.
 pub const DEFAULT_SETTINGS_FILE: &str = "rustune_settings.json";
 
@@ -54,6 +59,19 @@ impl Default for AppSettings {
 /// Loads settings from `path`, falling back to safe defaults on any read or
 /// parse error. Missing files are not treated as an error.
 pub fn load(path: &Path) -> AppSettings {
+    if is_symlink_or_reparse(path) {
+        tracing::warn!(path = %path.display(), "refusing symlink settings file; using defaults");
+        return AppSettings::default();
+    }
+    match fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_SETTINGS_FILE_BYTES => {
+            tracing::warn!(path = %path.display(), "settings file exceeds size cap; using defaults");
+            return AppSettings::default();
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return AppSettings::default(),
+        _ => {}
+    }
+
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return AppSettings::default(),
@@ -85,11 +103,35 @@ pub fn load(path: &Path) -> AppSettings {
     settings
 }
 
-/// Persists settings as pretty-printed JSON.
+/// Persists settings as pretty-printed JSON using atomic temp-file replacement.
+///
+/// # Errors
+/// Returns an error if `path` is a symlink/reparse point, serialization fails,
+/// or writing/renaming the settings file fails.
 pub fn save(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    if is_symlink_or_reparse(path) {
+        return Err(format!(
+            "refusing to overwrite symlink settings file {}",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+    }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|err| format!("could not serialize settings: {err}"))?;
-    fs::write(path, json).map_err(|err| format!("could not write {}: {err}", path.display()))
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if is_symlink_or_reparse(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    fs::write(&tmp_path, json)
+        .map_err(|err| format!("could not write {}: {err}", tmp_path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("could not replace {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 /// Converts a possibly relative root into an absolute path without requiring

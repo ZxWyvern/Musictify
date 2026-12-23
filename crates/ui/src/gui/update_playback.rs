@@ -8,6 +8,7 @@ use rustune_core::RepeatMode;
 use crate::gui_helpers::{now_epoch_ms, shuffle_queue_preserving_current};
 use crate::lyrics;
 
+use super::state::load_all_tracks;
 use super::{Message, RustuneApp, View};
 
 impl RustuneApp {
@@ -127,7 +128,7 @@ impl RustuneApp {
                     }
                     Ok(None) => {
                         if !self.cached_lyrics_track_ids.contains(&track_id) {
-                            self.failed_lyrics_track_ids.insert(track_id.clone());
+                            self.record_failed_lyrics(track_id.clone());
                         }
                         self.status_message =
                             format!("Failed to fetch lyrics for \"{track_title}\": not found.");
@@ -139,7 +140,7 @@ impl RustuneApp {
                     }
                     Err(err) => {
                         if !self.cached_lyrics_track_ids.contains(&track_id) {
-                            self.failed_lyrics_track_ids.insert(track_id.clone());
+                            self.record_failed_lyrics(track_id.clone());
                         }
                         self.status_message =
                             format!("Failed to fetch lyrics for \"{track_title}\": {err}");
@@ -158,13 +159,7 @@ impl RustuneApp {
                         .unwrap_or(0);
                     self.sleeve_hex(idx)
                 });
-                if !self.ambient_color_cache.contains_key(&track_id)
-                    && self.ambient_color_cache.len() >= 256
-                {
-                    self.ambient_color_cache.clear();
-                }
-                self.ambient_color_cache
-                    .insert(track_id.clone(), hex.clone());
+                self.cache_ambient_color(track_id.clone(), hex.clone());
                 if self.current_track().is_some_and(|t| t.id == track_id) {
                     self.ambient_bg.set_target_hex(&hex);
                     if self.view == View::Stats {
@@ -245,6 +240,20 @@ impl RustuneApp {
                     self.refresh_stats_cache_if_needed();
                 }
                 return Task::batch([lyrics_task, ambient_task]);
+            }
+            Message::PlayLibraryTrack(track_id) => {
+                if let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) {
+                    return self.handle_playback_message(Message::PlayTrack(pos));
+                }
+                let all_tracks: Vec<_> = load_all_tracks(&self.db)
+                    .into_iter()
+                    .filter(|t| !t.id.starts_with("demo-"))
+                    .collect();
+                if let Some(pos) = all_tracks.iter().position(|t| t.id == track_id) {
+                    self.tracks = all_tracks;
+                    self.sync_library_cache(&self.tracks.clone());
+                    return self.handle_playback_message(Message::PlayTrack(pos));
+                }
             }
             Message::TogglePlayPause => {
                 let state = self.player.state();
@@ -333,17 +342,29 @@ impl RustuneApp {
                     "Queue shuffled (minimum 3 tracks between same artist).".to_string();
             }
             Message::SeekChanged(secs) => {
-                self.seek_secs = secs;
+                if !secs.is_finite() {
+                    return Task::none();
+                }
+                let max_secs = self
+                    .current_track()
+                    .map(|t| (t.duration_ms as f32 / 1000.0).max(1.0))
+                    .unwrap_or(1.0);
+                let clamped = secs.clamp(0.0, max_secs);
+                self.seek_secs = clamped;
                 let _ = self
                     .player
-                    .send(PlaybackCommand::SeekMs((secs * 1000.0) as u64));
+                    .send(PlaybackCommand::SeekMs((clamped * 1000.0) as u64));
             }
             Message::VolumeChanged(vol) => {
-                self.volume = vol;
-                if vol > 0.001 {
-                    self.prev_volume = vol;
+                if !vol.is_finite() {
+                    return Task::none();
                 }
-                let _ = self.player.send(PlaybackCommand::SetVolume(vol));
+                let clamped = vol.clamp(0.0, 1.0);
+                self.volume = clamped;
+                if clamped > 0.001 {
+                    self.prev_volume = clamped;
+                }
+                let _ = self.player.send(PlaybackCommand::SetVolume(clamped));
             }
             _ => {}
         }

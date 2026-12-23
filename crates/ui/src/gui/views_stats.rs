@@ -160,13 +160,18 @@ impl RustuneApp {
         let patterns = &cache.patterns;
         let analytics = &cache.analytics;
         let layout = compute_responsive_layout(self.window_size.width, self.show_queue);
-        let stage_width = (self.window_size.width
+        let raw_stage_w = self.window_size.width
             - layout.library_sidebar_width
             - layout.queue_sidebar_width
-            - 56.0)
-            .max(260.0);
+            - 56.0;
+        let stage_width = if raw_stage_w.is_finite() {
+            raw_stage_w.max(260.0)
+        } else {
+            640.0
+        };
         let stack_pairs = stage_width < 720.0;
         let compact_hero = stage_width < 660.0;
+        let stack_card_inner = stage_width < 460.0;
 
         let header = row![
             column![
@@ -226,9 +231,7 @@ impl RustuneApp {
                     text("24h Listening Clock & Rhythm")
                         .size(14)
                         .color(p.text_primary),
-                    row![clock_svg, tod_col]
-                        .spacing(16)
-                        .align_y(Alignment::Center),
+                    pair_or_stack(stack_card_inner, clock_svg, tod_col),
                 ]
                 .spacing(10),
             )
@@ -251,8 +254,18 @@ impl RustuneApp {
 
         let donuts_row = pair_or_stack(
             stack_pairs,
-            build_behavior_donut_card(p, analytics, cache.behavior_donut_svg.clone()),
-            build_format_donut_card(p, analytics, cache.format_donut_svg.clone()),
+            build_behavior_donut_card(
+                p,
+                analytics,
+                cache.behavior_donut_svg.clone(),
+                stack_card_inner,
+            ),
+            build_format_donut_card(
+                p,
+                analytics,
+                cache.format_donut_svg.clone(),
+                stack_card_inner,
+            ),
         );
 
         let rankings_row = pair_or_stack(
@@ -603,6 +616,7 @@ fn build_behavior_donut_card<'a>(
     p: &'a Palette,
     analytics: &ListeningAnalytics,
     donut_handle: Handle,
+    stack_inner: bool,
 ) -> Element<'a, Message> {
     let donut = svg_chart_fixed(donut_handle, 156.0, 156.0);
 
@@ -643,7 +657,7 @@ fn build_behavior_donut_card<'a>(
             text("Playback Engagement Ratio")
                 .size(14)
                 .color(p.text_primary),
-            row![donut, legend].spacing(14).align_y(Alignment::Center),
+            pair_or_stack(stack_inner, donut, legend.into()),
         ]
         .spacing(10),
     )
@@ -657,6 +671,7 @@ fn build_format_donut_card<'a>(
     p: &'a Palette,
     analytics: &ListeningAnalytics,
     donut_handle: Handle,
+    stack_inner: bool,
 ) -> Element<'a, Message> {
     let total_tracks = analytics.library_track_count.max(1);
     let donut = svg_chart_fixed(donut_handle, 156.0, 156.0);
@@ -686,7 +701,7 @@ fn build_format_donut_card<'a>(
             text("Library Codec & Hi-Fi Mix")
                 .size(14)
                 .color(p.text_primary),
-            row![donut, legend].spacing(14).align_y(Alignment::Center),
+            pair_or_stack(stack_inner, donut, legend.into()),
         ]
         .spacing(10),
     )
@@ -813,7 +828,11 @@ fn legend_row<'a>(
 }
 
 fn ratio_bar<'a>(ratio: f32, fill_color: Color) -> Element<'a, Message> {
-    let pct = ratio.clamp(0.0, 1.0);
+    let pct = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let filled_portion = ((pct * 100.0).round() as u16).max(u16::from(pct > 0.0));
     let empty_portion = 100u16.saturating_sub(filled_portion);
 
@@ -866,9 +885,9 @@ fn svg_chart_fixed<'a>(handle: Handle, width_px: f32, height_px: f32) -> Element
 
 fn format_delta_label(delta_pct: Option<f32>, suffix: &str) -> String {
     match delta_pct {
-        Some(pct) if pct >= 0.0 => format!("+{pct:.0}% {suffix}"),
-        Some(pct) => format!("{pct:.0}% {suffix}"),
-        None => format!("Baseline {suffix}"),
+        Some(pct) if pct.is_finite() && pct >= 0.0 => format!("+{pct:.0}% {suffix}"),
+        Some(pct) if pct.is_finite() => format!("{pct:.0}% {suffix}"),
+        _ => format!("Baseline {suffix}"),
     }
 }
 

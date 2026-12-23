@@ -8,10 +8,11 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use rustune_core::Track;
 use serde::Deserialize;
+
+use crate::net::{base_https_curl_args, is_symlink_or_reparse, run_curl_bounded};
 
 /// Official LRCLIB endpoints.
 const LRCLIB_GET_ENDPOINT: &str = "https://lrclib.net/api/get";
@@ -21,8 +22,8 @@ const NETEASE_SEARCH_ENDPOINT: &str = "https://music.163.com/api/search/get";
 const NETEASE_LYRIC_ENDPOINT: &str = "https://music.163.com/api/song/lyric";
 const LYRICS_OVH_BASE: &str = "https://api.lyrics.ovh/v1";
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Maximum bytes read from any lyrics HTTP API response or local `.lrc` sidecar.
+const MAX_LYRICS_BYTES: usize = 2 * 1024 * 1024;
 
 /// Single timestamped line parsed from an LRC file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +200,9 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
         }
     };
 
-    Some(mins * 60_000 + secs * 1_000 + millis)
+    let mins_ms = mins.checked_mul(60_000)?;
+    let secs_ms = secs.checked_mul(1_000)?;
+    mins_ms.checked_add(secs_ms)?.checked_add(millis)
 }
 
 /// Returns the index of the currently active synced lyric line for `position_ms`.
@@ -226,6 +229,13 @@ pub fn format_lrc_timestamp(ms: u64) -> String {
 /// Looks for a local `.lrc` sidecar file next to `audio_path` (100% offline).
 pub fn load_sidecar_lrc(audio_path: &Path) -> Option<FetchedLyrics> {
     let lrc_path = audio_path.with_extension("lrc");
+    if is_symlink_or_reparse(&lrc_path) {
+        return None;
+    }
+    let meta = fs::metadata(&lrc_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LYRICS_BYTES as u64 {
+        return None;
+    }
     let raw = fs::read_to_string(lrc_path).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -239,19 +249,6 @@ pub fn load_sidecar_lrc(audio_path: &Path) -> Option<FetchedLyrics> {
     })
 }
 
-#[cfg(windows)]
-fn quiet_command(program: &str) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-#[cfg(not(windows))]
-fn quiet_command(program: &str) -> Command {
-    Command::new(program)
-}
-
 /// Fetches synced/plain lyrics over HTTPS using free keyless providers in order:
 /// 1. LRCLIB (`/api/get` + cleaned `/api/search`)
 /// 2. NetEase Cloud Music (`music.163.com` search + synced LRC)
@@ -259,6 +256,10 @@ fn quiet_command(program: &str) -> Command {
 /// 4. Lyrics.ovh (`api.lyrics.ovh/v1` plain lyrics)
 ///
 /// Immediately returns an error when `offline_strict` is `true`.
+///
+/// # Errors
+/// Returns an error if `offline_strict` is enabled or if all attempted network
+/// requests fail.
 pub fn fetch_lrclib_lyrics(
     track: &Track,
     offline_strict: bool,
@@ -440,16 +441,15 @@ fn fetch_netease_lyrics(
 }
 
 fn base_curl_args() -> Vec<String> {
-    vec![
-        "--fail".to_string(),
-        "--silent".to_string(),
-        "--show-error".to_string(),
-        "--location".to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--max-time".to_string(),
-        "8".to_string(),
-    ]
+    base_https_curl_args(8, MAX_LYRICS_BYTES)
+}
+
+fn sanitize_query_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn format_search_query(artist: &str, title: &str) -> String {
@@ -463,12 +463,11 @@ fn format_search_query(artist: &str, title: &str) -> String {
 /// Builds ordered `(artist, title)` query candidates by cleaning YouTube/yt-dlp
 /// title noise (`Artist - `, `(Lyrics Video)`, `(EP Version)`, `「...」`, etc.).
 pub fn build_lyrics_query_candidates(track: &Track) -> Vec<(String, String)> {
-    let raw_artist = track
-        .artist
-        .trim()
+    let raw_artist_clean = sanitize_query_field(&track.artist);
+    let raw_artist = raw_artist_clean
         .strip_suffix(" - Topic")
         .map(str::trim)
-        .unwrap_or_else(|| track.artist.trim());
+        .unwrap_or(raw_artist_clean.as_str());
     let primary_artist = raw_artist
         .split([',', ';', '&'])
         .next()
@@ -476,7 +475,8 @@ pub fn build_lyrics_query_candidates(track: &Track) -> Vec<(String, String)> {
         .filter(|a| !a.is_empty())
         .unwrap_or(raw_artist);
 
-    let clean_title = clean_track_title(&track.title, primary_artist);
+    let clean_raw_title = sanitize_query_field(&track.title);
+    let clean_title = clean_track_title(&clean_raw_title, primary_artist);
     let mut out = Vec::new();
     let mut push_unique = |a: &str, t: &str| {
         let a = if a.eq_ignore_ascii_case("Unknown Artist") {
@@ -500,7 +500,7 @@ pub fn build_lyrics_query_candidates(track: &Track) -> Vec<(String, String)> {
             push_unique(raw_artist, &clean_title);
         }
     }
-    push_unique(raw_artist, track.title.trim());
+    push_unique(raw_artist, &clean_raw_title);
     out
 }
 
@@ -591,8 +591,15 @@ fn strip_bracketed_segments(input: &str) -> String {
 }
 
 fn percent_encode_path_segment(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.trim().as_bytes() {
+    let trimmed = input.trim();
+    if trimmed == "." {
+        return "%2E".to_string();
+    }
+    if trimmed == ".." {
+        return "%2E%2E".to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for byte in trimmed.as_bytes() {
         match *byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(*byte as char);
@@ -678,25 +685,13 @@ pub fn parse_lyrics_ovh_json(json_bytes: &[u8]) -> Option<FetchedLyrics> {
 }
 
 fn run_curl(args: &[String]) -> Result<Vec<u8>, String> {
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let output = quiet_command(curl_bin)
-        .args(args)
-        .output()
-        .map_err(|err| format!("Could not run {curl_bin}: {err}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.lines().last().unwrap_or("request failed").trim();
-        return Err(format!("LRCLIB request failed: {msg}"));
-    }
-    Ok(output.stdout)
+    run_curl_bounded(args, MAX_LYRICS_BYTES)
 }
 
 /// Parses a single `/api/get` JSON object from LRCLIB.
+///
+/// # Errors
+/// Returns an error if `json_bytes` is not valid LRCLIB JSON.
 pub fn parse_lrclib_get_json(json_bytes: &[u8]) -> Result<Option<FetchedLyrics>, String> {
     let record: LrcLibRecord = serde_json::from_slice(json_bytes)
         .map_err(|err| format!("Invalid LRCLIB response: {err}"))?;
@@ -705,6 +700,9 @@ pub fn parse_lrclib_get_json(json_bytes: &[u8]) -> Result<Option<FetchedLyrics>,
 
 /// Parses an `/api/search` JSON array from LRCLIB, preferring synced lyrics
 /// and closest duration match.
+///
+/// # Errors
+/// Returns an error if `json_bytes` is not a valid LRCLIB search JSON array.
 pub fn parse_lrclib_search_json(
     json_bytes: &[u8],
     target_duration_ms: u64,
@@ -928,5 +926,15 @@ mod tests {
             percent_encode_path_segment("Ado / Test"),
             "Ado%20%2F%20Test"
         );
+        assert_eq!(percent_encode_path_segment(".."), "%2E%2E");
+        assert_eq!(percent_encode_path_segment("."), "%2E");
+    }
+
+    #[test]
+    fn parse_lrc_handles_huge_timestamp_without_overflow() {
+        let raw = "[99999999999999999:00.00]Overflow line\n[00:10.00]Valid";
+        let parsed = parse_lrc(raw);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].text, "Valid");
     }
 }

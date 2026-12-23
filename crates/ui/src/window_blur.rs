@@ -103,27 +103,42 @@ mod win32_blur {
         }
     }
 
+    /// # Safety
+    ///
+    /// `hwnd` must be a valid, non-null Win32 `HWND` for a live window belonging
+    /// to the current process, called from the thread owning that window.
+    #[deny(unsafe_op_in_unsafe_fn)]
     unsafe fn apply_acrylic_composition(hwnd: *mut c_void, enabled: bool) {
         type SetWcaFn =
             unsafe extern "system" fn(*mut c_void, *mut WindowCompositionAttribData) -> i32;
 
-        let user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        // SAFETY: `c"user32.dll"` is a static NUL-terminated ASCII C string;
+        // `GetModuleHandleA` returns a borrowed module handle or null.
+        let user32 = unsafe { GetModuleHandleA(c"user32.dll".as_ptr().cast()) };
         if user32.is_null() {
             return;
         }
-        let proc = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast());
+        // SAFETY: `user32` is non-null and `c"SetWindowCompositionAttribute"` is
+        // a static NUL-terminated ASCII C string.
+        let proc =
+            unsafe { GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast()) };
         if proc.is_null() {
             return;
         }
 
-        let set_wca: SetWcaFn = std::mem::transmute(proc);
+        // SAFETY: `SetWindowCompositionAttribute` in `user32.dll` matches the
+        // `extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL` ABI.
+        let set_wca: SetWcaFn = unsafe { std::mem::transmute::<*mut c_void, SetWcaFn>(proc) };
         let call = |mut policy: AccentPolicy| -> i32 {
             let mut data = WindowCompositionAttribData {
                 attrib: WCA_ACCENT_POLICY,
                 pv_data: (&raw mut policy).cast(),
                 cb_data: size_of::<AccentPolicy>(),
             };
-            set_wca(hwnd, &raw mut data)
+            // SAFETY: `hwnd` is guaranteed valid by the caller, `policy` is POD
+            // and lives for the duration of the synchronous Win32 call, and
+            // `cb_data` equals `size_of::<AccentPolicy>()`.
+            unsafe { set_wca(hwnd, &raw mut data) }
         };
 
         let policy = if enabled {

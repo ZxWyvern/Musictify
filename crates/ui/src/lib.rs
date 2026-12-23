@@ -16,6 +16,7 @@ pub mod import_progress;
 pub mod importer;
 pub mod installer;
 pub mod lyrics;
+mod net;
 pub mod paths;
 pub mod recap;
 pub mod settings;

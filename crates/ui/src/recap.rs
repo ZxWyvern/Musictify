@@ -14,6 +14,7 @@ use rustune_stats::{
 };
 
 use crate::charts::{render_daily_trend_svg, render_hourly_clock_svg};
+use crate::net::is_symlink_or_reparse;
 use crate::theme::parse_hex_rgb;
 
 /// Aggregated summary metrics rendered onto an exportable Recap Card.
@@ -50,7 +51,7 @@ pub fn escape_xml(input: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             '\t' | '\n' | '\r' => out.push(ch),
-            c if c.is_control() => {}
+            c if c.is_control() || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             c => out.push(c),
         }
     }
@@ -123,17 +124,32 @@ pub fn render_recap_svg(data: &RecapCardData) -> String {
     let period = escape_xml(&data.period_label);
     let persona_title = escape_xml(&data.persona_title);
     let persona_subtitle = escape_xml(&data.persona_subtitle);
-    let hours_label = format!("{:.1} hrs", data.total_hours.max(0.0));
-    let peak_label = data
-        .peak_hour_utc
+    let safe_hours = if data.total_hours.is_finite() {
+        data.total_hours.max(0.0)
+    } else {
+        0.0
+    };
+    let hours_label = format!("{safe_hours:.1} hrs");
+    let valid_peak = data.peak_hour_utc.filter(|&h| h < 24);
+    let peak_label = valid_peak
         .map(|h| format!("{h:02}:00 UTC"))
         .unwrap_or_else(|| "--".to_string());
-    let completion_label = format!("{:.0}%", data.completion_rate_pct.clamp(0.0, 100.0));
-    let explored_label = format!("{:.0}%", data.library_explored_pct.clamp(0.0, 100.0));
+    let safe_completion = if data.completion_rate_pct.is_finite() {
+        data.completion_rate_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let completion_label = format!("{safe_completion:.0}%");
+    let safe_explored = if data.library_explored_pct.is_finite() {
+        data.library_explored_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let explored_label = format!("{safe_explored:.0}%");
     let wow_label = match data.week_over_week_pct {
-        Some(pct) if pct >= 0.0 => format!("+{pct:.0}% vs prev 7d"),
-        Some(pct) => format!("{pct:.0}% vs prev 7d"),
-        None => format!("{} artists spun", data.unique_artists_played),
+        Some(pct) if pct.is_finite() && pct >= 0.0 => format!("+{pct:.0}% vs prev 7d"),
+        Some(pct) if pct.is_finite() => format!("{pct:.0}% vs prev 7d"),
+        _ => format!("{} artists spun", data.unique_artists_played),
     };
 
     let mut artists_svg = String::new();
@@ -206,7 +222,7 @@ pub fn render_recap_svg(data: &RecapCardData) -> String {
 
     let trend_svg = render_daily_trend_svg(&data.daily_14d, &accent);
     let trend_inner = strip_outer_svg_tag(&trend_svg);
-    let clock_svg = render_hourly_clock_svg(&data.hourly_plays, data.peak_hour_utc, &accent);
+    let clock_svg = render_hourly_clock_svg(&data.hourly_plays, valid_peak, &accent);
     let clock_inner = strip_outer_svg_tag(&clock_svg);
 
     format!(
@@ -318,11 +334,21 @@ fn user_export_candidates() -> Vec<PathBuf> {
 
 /// Renders and writes an SVG Recap Card inside `target_dir` and returns the
 /// resulting file path.
+///
+/// # Errors
+/// Returns an error if `target_dir` or the output file is a symlink/reparse
+/// point, if the directory cannot be created, or if writing fails.
 pub fn export_recap_svg(
     data: &RecapCardData,
     target_dir: &Path,
     timestamp_ms: i64,
 ) -> Result<PathBuf, String> {
+    if is_symlink_or_reparse(target_dir) {
+        return Err(format!(
+            "Refusing to write recap into symlink directory {}",
+            target_dir.display()
+        ));
+    }
     fs::create_dir_all(target_dir).map_err(|err| {
         format!(
             "Could not create recap directory {}: {err}",
@@ -331,6 +357,12 @@ pub fn export_recap_svg(
     })?;
     let safe_ts = timestamp_ms.max(0);
     let out_path = target_dir.join(format!("rustune-recap-{safe_ts}.svg"));
+    if is_symlink_or_reparse(&out_path) {
+        return Err(format!(
+            "Refusing to overwrite symlink {}",
+            out_path.display()
+        ));
+    }
     let svg = render_recap_svg(data);
     fs::write(&out_path, svg)
         .map_err(|err| format!("Could not write {}: {err}", out_path.display()))?;
@@ -425,5 +457,20 @@ mod tests {
         assert!(path.is_file());
         let contents = fs::read_to_string(&path).expect("read exported svg");
         assert_eq!(contents, render_recap_svg(&data));
+    }
+
+    #[test]
+    fn render_recap_svg_sanitizes_non_finite_floats() {
+        let mut data = build_recap_data(&[], &[], 10_000, "#1ED760");
+        data.total_hours = f64::NAN;
+        data.completion_rate_pct = f32::INFINITY;
+        data.library_explored_pct = f32::NEG_INFINITY;
+        data.week_over_week_pct = Some(f32::NAN);
+        data.peak_hour_utc = Some(99);
+
+        let svg = render_recap_svg(&data);
+        assert!(svg.contains("0.0 hrs"));
+        assert!(!svg.contains("NaN"));
+        assert!(!svg.contains("inf"));
     }
 }

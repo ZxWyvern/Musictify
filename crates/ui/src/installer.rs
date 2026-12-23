@@ -8,11 +8,10 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::process::Command;
 
+use crate::net::is_symlink_or_reparse;
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::net::quiet_command;
 
 #[cfg(windows)]
 const UNINSTALL_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Rustune";
@@ -109,17 +108,109 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-#[cfg(windows)]
-fn quiet_command(program: &str) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
+fn is_protected_directory(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() || !dir.is_absolute() || dir.parent().is_none() {
+        return true;
+    }
+
+    let protected_vars = [
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "SystemRoot",
+        "WINDIR",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "CommonProgramFiles",
+        "PUBLIC",
+    ];
+    for var in protected_vars {
+        if let Some(val) = env::var_os(var).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(val);
+            if paths_match(dir, &p) {
+                return true;
+            }
+            if var == "LOCALAPPDATA" && paths_match(dir, &p.join("Programs")) {
+                return true;
+            }
+        }
+    }
+
+    if let Ok(cwd) = env::current_dir() {
+        if paths_match(dir, &cwd) {
+            return true;
+        }
+    }
+
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches(['\\', '/']);
+    matches!(
+        trimmed,
+        "" | "/" | "/usr" | "/bin" | "/etc" | "/var" | "/home" | "/users" | "/applications"
+    )
+}
+
+fn validate_install_dir(dir: &Path) -> Result<(), String> {
+    let text = dir.to_string_lossy();
+    if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        return Err("Install directory must be an absolute path.".to_string());
+    }
+    if text.chars().any(|c| c.is_control() || c == '"') {
+        return Err("Install directory contains invalid characters.".to_string());
+    }
+    if is_symlink_or_reparse(dir) {
+        return Err(format!(
+            "Refusing to use symlink or junction as directory: {}",
+            dir.display()
+        ));
+    }
+    if is_protected_directory(dir) {
+        return Err(format!(
+            "Refusing to operate on protected system or user folder: {}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn looks_like_rustune_dir(dir: &Path, is_data_dir: bool) -> bool {
+    let name_matches = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("rustune"));
+    if name_matches {
+        return true;
+    }
+    if is_data_dir {
+        dir.join("rustune_library.db").is_file() || dir.join("rustune_settings.json").is_file()
+    } else {
+        ["rustune-gui.exe", "rustune.exe", "rustune-gui", "rustune"]
+            .iter()
+            .any(|bin| dir.join(bin).is_file())
+    }
+}
+
+fn validate_uninstall_target(dir: &Path, is_data_dir: bool) -> Result<(), String> {
+    validate_install_dir(dir)?;
+    if dir.exists() && !looks_like_rustune_dir(dir, is_data_dir) {
+        return Err(format!(
+            "Refusing to delete {}: directory does not appear to belong to Rustune.",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Installs the current Rustune binary (and sibling CLI/GUI binary if present)
 /// into `opts.install_dir`, creates requested shortcuts, and registers the
 /// Windows Add/Remove Programs uninstaller under `HKCU`.
+///
+/// # Errors
+/// Returns an error if the current executable cannot be resolved, `install_dir`
+/// fails safety validation, or copying binaries fails.
 pub fn install_to_user_dir(opts: &InstallOptions) -> Result<InstallReport, String> {
     let current_exe =
         env::current_exe().map_err(|err| format!("Could not locate current executable: {err}"))?;
@@ -131,17 +222,26 @@ pub fn install_to_user_dir(opts: &InstallOptions) -> Result<InstallReport, Strin
 }
 
 /// Core installer logic parameterized by `source_dir` for unit testing.
+///
+/// # Errors
+/// Returns an error if `opts.install_dir` fails path validation or if creating
+/// the directory / copying binaries fails.
 pub fn install_from_source_dir(
     source_dir: &Path,
     current_exe: &Path,
     opts: &InstallOptions,
 ) -> Result<InstallReport, String> {
+    validate_install_dir(&opts.install_dir)?;
+
     fs::create_dir_all(&opts.install_dir).map_err(|err| {
         format!(
             "Could not create install directory {}: {err}",
             opts.install_dir.display()
         )
     })?;
+    if is_symlink_or_reparse(&opts.install_dir) {
+        return Err("Install directory resolved to a symlink or junction.".to_string());
+    }
 
     let gui_name = if cfg!(target_os = "windows") {
         "rustune-gui.exe"
@@ -159,8 +259,11 @@ pub fn install_from_source_dir(
 
     for bin_name in [gui_name, cli_name] {
         let src = source_dir.join(bin_name);
-        if src.is_file() {
+        if src.is_file() && !is_symlink_or_reparse(&src) {
             let dst = opts.install_dir.join(bin_name);
+            if is_symlink_or_reparse(&dst) {
+                return Err(format!("Refusing to overwrite symlink {}", dst.display()));
+            }
             if !paths_match(&src, &dst) {
                 fs::copy(&src, &dst).map_err(|err| {
                     format!(
@@ -177,9 +280,12 @@ pub fn install_from_source_dir(
         }
     }
 
-    if !copied_any {
+    if !copied_any && !is_symlink_or_reparse(current_exe) {
         if let Some(file_name) = current_exe.file_name() {
             let dst = opts.install_dir.join(file_name);
+            if is_symlink_or_reparse(&dst) {
+                return Err(format!("Refusing to overwrite symlink {}", dst.display()));
+            }
             if !paths_match(current_exe, &dst) {
                 fs::copy(current_exe, &dst).map_err(|err| {
                     format!(
@@ -225,7 +331,16 @@ pub fn install_from_source_dir(
 
 /// Removes shortcuts, Windows `HKCU` uninstall registry entry, installed
 /// binaries, and optionally user data (`%APPDATA%\Rustune`).
+///
+/// # Errors
+/// Returns an error if `opts.install_dir` or `opts.data_dir` fails safety
+/// validation or if deleting the directory fails.
 pub fn uninstall_rustune(opts: &UninstallOptions) -> Result<UninstallReport, String> {
+    validate_uninstall_target(&opts.install_dir, false)?;
+    if opts.remove_user_data {
+        validate_uninstall_target(&opts.data_dir, true)?;
+    }
+
     #[cfg(target_os = "windows")]
     let mut removed_shortcuts = 0usize;
     #[cfg(not(target_os = "windows"))]
@@ -237,7 +352,10 @@ pub fn uninstall_rustune(opts: &UninstallOptions) -> Result<UninstallReport, Str
             .into_iter()
             .flatten()
         {
-            if shortcut.is_file() && fs::remove_file(&shortcut).is_ok() {
+            if !is_symlink_or_reparse(&shortcut)
+                && shortcut.is_file()
+                && fs::remove_file(&shortcut).is_ok()
+            {
                 removed_shortcuts += 1;
             }
         }
@@ -247,7 +365,7 @@ pub fn uninstall_rustune(opts: &UninstallOptions) -> Result<UninstallReport, Str
     }
 
     let mut removed_user_data = false;
-    if opts.remove_user_data && opts.data_dir.is_dir() {
+    if opts.remove_user_data && opts.data_dir.is_dir() && !is_symlink_or_reparse(&opts.data_dir) {
         fs::remove_dir_all(&opts.data_dir).map_err(|err| {
             format!(
                 "Could not remove user data directory {}: {err}",
@@ -258,7 +376,7 @@ pub fn uninstall_rustune(opts: &UninstallOptions) -> Result<UninstallReport, Str
     }
 
     let mut scheduled_self_cleanup = false;
-    if opts.install_dir.is_dir() {
+    if opts.install_dir.is_dir() && !is_symlink_or_reparse(&opts.install_dir) {
         let running_inside = is_running_from_install_dir(&opts.install_dir);
         if running_inside {
             scheduled_self_cleanup = schedule_delayed_dir_removal(&opts.install_dir);
@@ -365,9 +483,20 @@ fn register_windows_uninstaller(install_dir: &Path, gui_exe: &Path) -> Result<()
 }
 
 fn schedule_delayed_dir_removal(dir: &Path) -> bool {
+    if validate_uninstall_target(dir, false).is_err() {
+        return false;
+    }
     #[cfg(target_os = "windows")]
     {
-        let script = "Start-Sleep -Milliseconds 900; Remove-Item -LiteralPath $env:RUSTUNE_CLEANUP_DIR -Recurse -Force -ErrorAction SilentlyContinue";
+        let script = concat!(
+            "Start-Sleep -Milliseconds 900; ",
+            "$d = $env:RUSTUNE_CLEANUP_DIR; ",
+            "if ($d -and (Test-Path -LiteralPath $d)) { ",
+            "$item = Get-Item -LiteralPath $d -Force; ",
+            "if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { ",
+            "Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue ",
+            "} }"
+        );
         quiet_command("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("RUSTUNE_CLEANUP_DIR", dir)
@@ -426,5 +555,41 @@ mod tests {
         .expect("uninstall should succeed");
         assert!(!install_dir.exists());
         assert!(data_dir.join("rustune_library.db").is_file());
+    }
+
+    #[test]
+    fn uninstall_rejects_protected_or_unrelated_directories() {
+        let root = tempdir().expect("tempdir");
+        let unrelated = root.path().join("SomeUserDocs");
+        fs::create_dir_all(&unrelated).expect("create unrelated dir");
+        fs::write(unrelated.join("important.txt"), b"keep").expect("write user file");
+
+        let err = uninstall_rustune(&UninstallOptions {
+            install_dir: unrelated.clone(),
+            data_dir: root.path().join("RustuneData"),
+            remove_user_data: false,
+        })
+        .expect_err("unrelated directory must be rejected");
+        assert!(err.contains("does not appear to belong to Rustune"));
+        assert!(unrelated.join("important.txt").is_file());
+
+        let rel_err = uninstall_rustune(&UninstallOptions {
+            install_dir: PathBuf::from("relative/Rustune"),
+            data_dir: root.path().join("RustuneData"),
+            remove_user_data: false,
+        })
+        .expect_err("relative path must be rejected");
+        assert!(rel_err.contains("absolute"));
+
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
+            let protected = PathBuf::from(local);
+            let prot_err = uninstall_rustune(&UninstallOptions {
+                install_dir: protected,
+                data_dir: root.path().join("RustuneData"),
+                remove_user_data: false,
+            })
+            .expect_err("LOCALAPPDATA must be rejected");
+            assert!(prot_err.contains("protected"));
+        }
     }
 }

@@ -72,7 +72,8 @@ impl ImportItemProgress {
         if self.state == ImportItemState::Done {
             return 1.0;
         }
-        self.percent.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0
+        let pct = self.percent.filter(|p| p.is_finite()).unwrap_or(0.0);
+        pct.clamp(0.0, 100.0) / 100.0
     }
 
     /// Detail line shown under the progress bar.
@@ -351,7 +352,11 @@ impl ImportProgressHandle {
 }
 
 fn apply_progress_update(inner: &mut ProgressInner, update: ProgressUpdate) {
-    let normalized_percent = update.percent.map(|percent| percent.clamp(0.0, 100.0));
+    const MAX_PROGRESS_ITEMS: usize = 1000;
+    let normalized_percent = update
+        .percent
+        .filter(|p| p.is_finite())
+        .map(|percent| percent.clamp(0.0, 100.0));
     if let Some(item) = inner.items.iter_mut().find(|item| item.key == update.id) {
         if let Some(title) = update.title.filter(|title| !title.trim().is_empty()) {
             item.title = title;
@@ -394,6 +399,17 @@ fn apply_progress_update(inner: &mut ProgressInner, update: ProgressUpdate) {
     } else {
         ImportItemState::Downloading
     };
+    if inner.items.len() >= MAX_PROGRESS_ITEMS {
+        if let Some(done_idx) = inner
+            .items
+            .iter()
+            .position(|item| item.state != ImportItemState::Downloading)
+        {
+            inner.items.remove(done_idx);
+        } else {
+            inner.items.remove(0);
+        }
+    }
     inner.items.push(ImportItemProgress {
         key: update.id,
         title,

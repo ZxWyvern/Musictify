@@ -204,6 +204,7 @@ impl RustuneApp {
             | Message::QueueRemove(_)
             | Message::ToggleMute
             | Message::PlayTrack(_)
+            | Message::PlayLibraryTrack(_)
             | Message::TogglePlayPause
             | Message::NextTrack
             | Message::PreviousTrack

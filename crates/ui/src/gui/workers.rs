@@ -10,11 +10,15 @@ use rustune_stats::is_valid_scrobble;
 
 use crate::gui_helpers::now_epoch_ms;
 use crate::lyrics;
+use crate::net::is_symlink_or_reparse;
 use crate::settings;
 use crate::theme::extract_dominant_color_encoded;
 use crate::updater;
 
 use super::{Message, RustuneApp};
+
+const MAX_CONCURRENT_LYRICS_FETCHES: usize = 4;
+const MAX_COVER_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
 
 impl RustuneApp {
     pub(super) fn spawn_update_check_task(&self) -> Task<Message> {
@@ -95,12 +99,7 @@ impl RustuneApp {
             .iter()
             .find(|t| t.id == track_id)
             .cloned()
-            .or_else(|| {
-                self.db
-                    .list_tracks(0, 500)
-                    .ok()
-                    .and_then(|all| all.into_iter().find(|t| t.id == track_id))
-            })
+            .or_else(|| self.library_tracks_by_id.get(track_id).cloned())
         else {
             return Task::none();
         };
@@ -163,7 +162,7 @@ impl RustuneApp {
 
         if self.offline_strict {
             if !self.cached_lyrics_track_ids.contains(&track.id) {
-                self.failed_lyrics_track_ids.insert(track.id.clone());
+                self.record_failed_lyrics(track.id.clone());
             }
             if is_current {
                 if !force_refresh {
@@ -183,6 +182,11 @@ impl RustuneApp {
         }
 
         if self.lyrics_fetching_track_ids.contains(&track.id) {
+            return Task::none();
+        }
+        if self.lyrics_fetching_track_ids.len() >= MAX_CONCURRENT_LYRICS_FETCHES {
+            self.status_message =
+                "Lyrics queue busy (max 4 concurrent downloads); try again shortly.".to_string();
             return Task::none();
         }
 
@@ -343,11 +347,18 @@ fn extract_sidecar_cover_dominant_color(audio_path: &Path) -> Option<String> {
         candidates.push(parent.join(name));
     }
     for candidate in candidates {
-        if candidate.is_file() {
-            if let Ok(bytes) = fs::read(&candidate) {
-                if let Some(hex) = extract_dominant_color_encoded(&bytes) {
-                    return Some(hex);
-                }
+        if is_symlink_or_reparse(&candidate) || !candidate.is_file() {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if meta.len() > MAX_COVER_SIDECAR_BYTES {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&candidate) {
+            if let Some(hex) = extract_dominant_color_encoded(&bytes) {
+                return Some(hex);
             }
         }
     }

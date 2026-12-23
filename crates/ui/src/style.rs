@@ -16,9 +16,6 @@ use crate::hot_reload::Palette;
 // Static constants
 // ---------------------------------------------------------------------------
 
-/// Solid fallback background when Reduce Blur (Performance Mode) is on.
-pub const CANVAS_BLACK: Color = Color::from_rgb(11.0 / 255.0, 13.0 / 255.0, 20.0 / 255.0);
-
 /// Soft frosted glass fill for pills, search bar, and circular controls.
 pub const SURFACE_ELEVATED: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.10);
 

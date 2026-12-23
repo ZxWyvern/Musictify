@@ -34,6 +34,9 @@ pub fn monogram(title: &str) -> String {
 
 /// Truncates `text` to `max_chars` Unicode scalar values, appending `...` if clipped.
 pub fn truncate_label(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -320,5 +323,17 @@ mod tests {
         assert!(!compact.show_stage);
         assert!(!compact.show_player_volume_slider);
         assert!(compact.search_bar_width >= 140.0);
+    }
+
+    #[test]
+    fn responsive_layout_handles_extreme_and_non_finite_widths() {
+        for bad in [0.0, -500.0, f32::NAN, f32::INFINITY, 100_000.0] {
+            let layout = compute_responsive_layout(bad, true);
+            assert!(layout.search_bar_width.is_finite());
+            assert!(layout.search_bar_width >= 140.0);
+            assert!(layout.player_left_width.is_finite());
+            assert!(layout.player_right_width.is_finite());
+        }
+        assert_eq!(truncate_label("Hello", 0), "");
     }
 }

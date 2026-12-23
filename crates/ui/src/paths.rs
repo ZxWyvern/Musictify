@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use rustune_library::LibraryDb;
 
+use crate::net::is_symlink_or_reparse;
 use crate::settings::{self, DEFAULT_DOWNLOAD_DIR, DEFAULT_SETTINGS_FILE};
 
 /// Default theme hot-reload filename.
@@ -146,7 +147,7 @@ pub fn legacy_candidate_dirs(data_dir: &Path) -> Vec<PathBuf> {
                     .flatten()
                     .filter_map(|entry| {
                         let path = entry.path();
-                        if !path.is_dir() || path == exe_dir {
+                        if !path.is_dir() || is_symlink_or_reparse(&path) || path == exe_dir {
                             return None;
                         }
                         let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
@@ -234,15 +235,29 @@ pub fn migrate_from_candidates(paths: &AppPaths, candidates: &[PathBuf]) {
 }
 
 fn copy_dir_missing(src: &Path, dst: &Path) {
+    const MAX_MIGRATION_DEPTH: usize = 16;
+    copy_dir_missing_bounded(src, dst, 0, MAX_MIGRATION_DEPTH);
+}
+
+fn copy_dir_missing_bounded(src: &Path, dst: &Path, depth: usize, max_depth: usize) {
+    if depth > max_depth || is_symlink_or_reparse(src) || is_symlink_or_reparse(dst) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(src) else {
         return;
     };
     let _ = fs::create_dir_all(dst);
     for entry in entries.flatten() {
         let src_path = entry.path();
+        if is_symlink_or_reparse(&src_path) {
+            continue;
+        }
         let dst_path = dst.join(entry.file_name());
+        if is_symlink_or_reparse(&dst_path) {
+            continue;
+        }
         if src_path.is_dir() {
-            copy_dir_missing(&src_path, &dst_path);
+            copy_dir_missing_bounded(&src_path, &dst_path, depth + 1, max_depth);
         } else if src_path.is_file() && !dst_path.exists() {
             let _ = fs::copy(&src_path, &dst_path);
         }

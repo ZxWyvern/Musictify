@@ -83,6 +83,7 @@ pub enum Message {
     ToggleMute,
     AcceptConsent,
     PlayTrack(usize),
+    PlayLibraryTrack(String),
     TogglePlayPause,
     NextTrack,
     PreviousTrack,

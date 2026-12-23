@@ -103,13 +103,18 @@ impl RustuneApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let seek_secs = if self.seek_secs.is_finite() {
+            self.seek_secs.clamp(0.0, max_secs)
+        } else {
+            0.0
+        };
         let seek_row = row![
-            text(format_duration_ms((self.seek_secs * 1000.0) as u64))
+            text(format_duration_ms((seek_secs * 1000.0) as u64))
                 .size(11)
                 .color(p.text_tertiary)
                 .width(Length::Fixed(34.0))
                 .align_x(Horizontal::Right),
-            slider(0.0..=max_secs, self.seek_secs, Message::SeekChanged)
+            slider(0.0..=max_secs, seek_secs, Message::SeekChanged)
                 .step(0.1_f32)
                 .style(move |_, status| style::spotify_slider(p, status))
                 .width(Length::Fill),
@@ -160,8 +165,13 @@ impl RustuneApp {
         .width(Length::Fixed(layout.player_right_width));
 
         if layout.show_player_volume_slider {
+            let safe_vol = if self.volume.is_finite() {
+                self.volume.clamp(0.0, 1.0)
+            } else {
+                0.75
+            };
             right_row = right_row.push(
-                slider(0.0..=1.0, self.volume, Message::VolumeChanged)
+                slider(0.0..=1.0, safe_vol, Message::VolumeChanged)
                     .step(0.01_f32)
                     .style(move |_, status| style::spotify_slider(p, status))
                     .width(Length::Fixed(96.0)),

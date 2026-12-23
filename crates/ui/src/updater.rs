@@ -6,12 +6,18 @@
 //! is `true`, no outbound network request is ever made.
 
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+
+use crate::net::{
+    base_https_curl_args, download_https_to_file_bounded, is_symlink_or_reparse, quiet_command,
+    run_curl_bounded,
+};
 
 /// Version compiled into this Rustune binary.
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -26,8 +32,14 @@ pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/ZxWyvern/Rustune/rele
 /// Required HTTPS prefix for validated release page URLs.
 const GITHUB_RELEASES_PREFIX: &str = "https://github.com/ZxWyvern/Rustune/releases/";
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Maximum bytes accepted for the GitHub `/releases/latest` JSON response.
+const MAX_RELEASE_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum bytes accepted for `SHA256SUMS.txt`.
+const MAX_SUMS_BYTES: usize = 1024 * 1024;
+
+/// Maximum bytes accepted for a release archive download.
+const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Metadata describing an available newer Rustune release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +110,28 @@ struct GitHubLatestRelease {
     prerelease: bool,
 }
 
+/// Validates and canonicalizes a strict stable `major.minor.patch` version string
+/// without any path traversal, build metadata, or pre-release suffixes.
+fn canonical_stable_semver(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err("Invalid release version format.".to_string());
+    }
+    let parsed = parse_semver(trimmed)
+        .filter(|v| v.is_stable)
+        .ok_or_else(|| "Release version must be a stable X.Y.Z semver.".to_string())?;
+    Ok(format!(
+        "{}.{}.{}",
+        parsed.major, parsed.minor, parsed.patch
+    ))
+}
+
 /// Parses a GitHub `/releases/latest` JSON payload and returns `Some(`[`AppUpdateInfo`]`)`
 /// when a newer stable release is available for `current_version`.
+///
+/// # Errors
+/// Returns an error if `json_bytes` is invalid JSON or the release tag fails
+/// strict stable version validation.
 pub fn parse_github_release_json(
     json_bytes: &[u8],
     current_version: &str,
@@ -115,11 +147,7 @@ pub fn parse_github_release_json(
         return Ok(None);
     }
 
-    let latest_clean = release
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
+    let latest_clean = canonical_stable_semver(&release.tag_name)?;
     let current_clean = current_version
         .trim()
         .trim_start_matches(['v', 'V'])
@@ -135,82 +163,65 @@ pub fn parse_github_release_json(
 
 fn validate_release_url(candidate: &str) -> String {
     let trimmed = candidate.trim();
-    if trimmed.starts_with(GITHUB_RELEASES_PREFIX) && !trimmed.chars().any(char::is_whitespace) {
+    if is_safe_release_url(trimmed) {
         trimmed.to_string()
     } else {
         GITHUB_RELEASES_PAGE.to_string()
     }
 }
 
-#[cfg(windows)]
-fn quiet_command(program: &str) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-#[cfg(not(windows))]
-fn quiet_command(program: &str) -> Command {
-    Command::new(program)
+fn is_safe_release_url(url: &str) -> bool {
+    url.starts_with(GITHUB_RELEASES_PREFIX)
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\'')
+        && !url.contains("..")
 }
 
 /// Checks GitHub Releases for a newer version of Rustune.
 ///
 /// Immediately returns an error without performing any network I/O when
 /// `offline_strict` is `true`.
+///
+/// # Errors
+/// Returns an error when `offline_strict` is enabled, `curl` fails, the
+/// response exceeds `MAX_RELEASE_JSON_BYTES`, or the JSON payload is invalid.
 pub fn check_for_app_update(offline_strict: bool) -> Result<Option<AppUpdateInfo>, String> {
     if offline_strict {
         return Err("Offline strict mode is enabled; update check skipped.".to_string());
     }
 
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
     let user_agent = format!("Rustune/{CURRENT_APP_VERSION}");
+    let mut args = base_https_curl_args(12, MAX_RELEASE_JSON_BYTES);
+    args.extend([
+        "-H".to_string(),
+        "Accept: application/vnd.github+json".to_string(),
+        "-H".to_string(),
+        format!("User-Agent: {user_agent}"),
+        "--".to_string(),
+        GITHUB_LATEST_RELEASE_API.to_string(),
+    ]);
 
-    let output = quiet_command(curl_bin)
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--max-time",
-            "12",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            &format!("User-Agent: {user_agent}"),
-            "--",
-            GITHUB_LATEST_RELEASE_API,
-        ])
-        .output()
-        .map_err(|err| format!("Could not run {curl_bin}: {err}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.lines().last().unwrap_or("request failed").trim();
-        return Err(format!("Update check failed: {msg}"));
-    }
-
-    parse_github_release_json(&output.stdout, CURRENT_APP_VERSION)
+    let stdout = run_curl_bounded(&args, MAX_RELEASE_JSON_BYTES)?;
+    parse_github_release_json(&stdout, CURRENT_APP_VERSION)
 }
 
 /// Opens a validated Rustune GitHub Releases URL in the user's default browser
 /// without invoking a shell.
+///
+/// # Errors
+/// Returns an error if `url` is not a safe Rustune GitHub Releases URL or if
+/// spawning the OS URL handler fails.
 pub fn open_release_page(url: &str) -> Result<(), String> {
-    if !url.starts_with(GITHUB_RELEASES_PREFIX) || url.chars().any(char::is_whitespace) {
+    let trimmed = url.trim();
+    if !is_safe_release_url(trimmed) {
         return Err("Refusing to open untrusted release URL.".to_string());
     }
 
     #[cfg(target_os = "windows")]
     {
         quiet_command("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", url])
+            .args(["url.dll,FileProtocolHandler", trimmed])
             .spawn()
             .map_err(|err| format!("Could not open browser: {err}"))?;
     }
@@ -218,7 +229,7 @@ pub fn open_release_page(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         quiet_command("open")
-            .arg(url)
+            .arg(trimmed)
             .spawn()
             .map_err(|err| format!("Could not open browser: {err}"))?;
     }
@@ -226,7 +237,7 @@ pub fn open_release_page(url: &str) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         quiet_command("xdg-open")
-            .arg(url)
+            .arg(trimmed)
             .spawn()
             .map_err(|err| format!("Could not open browser: {err}"))?;
     }
@@ -236,7 +247,8 @@ pub fn open_release_page(url: &str) -> Result<(), String> {
 
 /// Returns the expected release archive filename for `version` (without leading `v`).
 pub fn release_archive_name(version: &str) -> String {
-    let clean = version.trim().trim_start_matches(['v', 'V']);
+    let clean = canonical_stable_semver(version)
+        .unwrap_or_else(|_| version.trim().trim_start_matches(['v', 'V']).to_string());
     if cfg!(target_os = "windows") {
         format!("rustune-v{clean}-windows-x64-portable.zip")
     } else {
@@ -246,11 +258,15 @@ pub fn release_archive_name(version: &str) -> String {
 
 /// Builds the official GitHub Releases download URL for an asset of `version`.
 pub fn release_asset_url(version: &str, asset_name: &str) -> String {
-    let clean = version.trim().trim_start_matches(['v', 'V']);
+    let clean = canonical_stable_semver(version)
+        .unwrap_or_else(|_| version.trim().trim_start_matches(['v', 'V']).to_string());
     format!("https://github.com/ZxWyvern/Rustune/releases/download/v{clean}/{asset_name}")
 }
 
 /// Extracts the expected lowercase SHA-256 hex digest for `asset_name` from `SHA256SUMS.txt`.
+///
+/// # Errors
+/// Returns an error if no valid 64-character hex checksum entry exists for `asset_name`.
 pub fn parse_sha256_sums(sums_text: &str, asset_name: &str) -> Result<String, String> {
     for line in sums_text.lines() {
         let trimmed = line.trim();
@@ -264,6 +280,9 @@ pub fn parse_sha256_sums(sums_text: &str, asset_name: &str) -> Result<String, St
         };
         let name = name_raw.trim_start_matches('*');
         if name == asset_name {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("Malformed SHA-256 digest for {asset_name}."));
+            }
             return Ok(hash.to_ascii_lowercase());
         }
     }
@@ -271,10 +290,32 @@ pub fn parse_sha256_sums(sums_text: &str, asset_name: &str) -> Result<String, St
 }
 
 /// Verifies that the SHA-256 digest of `path` matches `expected_hex`.
+///
+/// # Errors
+/// Returns an error if `path` is a symlink/reparse point, cannot be read, or
+/// its SHA-256 digest does not match `expected_hex`.
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
-    let bytes =
-        fs::read(path).map_err(|err| format!("Could not read {}: {err}", path.display()))?;
-    let actual_hex = hex::encode(Sha256::digest(&bytes));
+    if is_symlink_or_reparse(path) {
+        return Err(format!(
+            "Refusing to hash symlink/reparse file {}.",
+            path.display()
+        ));
+    }
+    let file =
+        File::open(path).map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_hex = hex::encode(hasher.finalize());
     if actual_hex != expected_hex.trim().to_ascii_lowercase() {
         return Err(format!(
             "SHA-256 mismatch for {} (expected {}, got {}).",
@@ -286,9 +327,42 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String>
     Ok(())
 }
 
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_unique_staging_dir(version: &str) -> Result<StagingDirGuard, String> {
+    let base = env::temp_dir();
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..16u32 {
+        let candidate = base.join(format!("rustune-update-v{version}-{pid}-{nanos}-{attempt}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(StagingDirGuard(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("Could not create update staging directory: {err}"));
+            }
+        }
+    }
+    Err("Could not allocate unique update staging directory.".to_string())
+}
+
 /// Downloads the release archive and `SHA256SUMS.txt` for `info`, verifies the
 /// checksum, replaces the running executable(s) with `.bak` rollback backup,
 /// and returns the path to the updated GUI executable.
+///
+/// # Errors
+/// Returns an error if `offline_strict` is enabled, `info.latest_version` is
+/// invalid, download or SHA-256 verification fails, archive entries contain
+/// traversal paths, or binary replacement fails.
 pub fn download_and_apply_update(
     info: &AppUpdateInfo,
     offline_strict: bool,
@@ -297,30 +371,34 @@ pub fn download_and_apply_update(
         return Err("Offline strict mode is enabled; self-update blocked.".to_string());
     }
 
+    let clean_version = canonical_stable_semver(&info.latest_version)?;
     let current_exe =
         env::current_exe().map_err(|err| format!("Could not locate current executable: {err}"))?;
     let target_dir = current_exe
         .parent()
         .ok_or_else(|| "Current executable has no parent directory.".to_string())?;
 
-    let archive_name = release_archive_name(&info.latest_version);
-    let archive_url = release_asset_url(&info.latest_version, &archive_name);
-    let sums_url = release_asset_url(&info.latest_version, "SHA256SUMS.txt");
+    let archive_name = release_archive_name(&clean_version);
+    let archive_url = release_asset_url(&clean_version, &archive_name);
+    let sums_url = release_asset_url(&clean_version, "SHA256SUMS.txt");
 
-    let staging_dir = env::temp_dir().join(format!("rustune-update-v{}", info.latest_version));
-    let _ = fs::remove_dir_all(&staging_dir);
-    fs::create_dir_all(&staging_dir)
-        .map_err(|err| format!("Could not create update staging directory: {err}"))?;
+    let staging_guard = create_unique_staging_dir(&clean_version)?;
+    let staging_dir = &staging_guard.0;
 
     let sums_path = staging_dir.join("SHA256SUMS.txt");
     let archive_path = staging_dir.join(&archive_name);
     let extract_dir = staging_dir.join("extracted");
-    fs::create_dir_all(&extract_dir)
+    fs::create_dir(&extract_dir)
         .map_err(|err| format!("Could not create extract directory: {err}"))?;
 
-    download_https_to_file(&sums_url, &sums_path)?;
-    download_https_to_file(&archive_url, &archive_path)?;
+    download_https_to_file_bounded(&sums_url, &sums_path, 30, MAX_SUMS_BYTES)?;
+    download_https_to_file_bounded(&archive_url, &archive_path, 120, MAX_ARCHIVE_BYTES)?;
 
+    let sums_meta = fs::symlink_metadata(&sums_path)
+        .map_err(|err| format!("Could not stat SHA256SUMS.txt: {err}"))?;
+    if sums_meta.len() > MAX_SUMS_BYTES as u64 {
+        return Err("SHA256SUMS.txt exceeded size limit.".to_string());
+    }
     let sums_text = fs::read_to_string(&sums_path)
         .map_err(|err| format!("Could not read SHA256SUMS.txt: {err}"))?;
     let expected_hash = parse_sha256_sums(&sums_text, &archive_name)?;
@@ -329,6 +407,8 @@ pub fn download_and_apply_update(
     extract_archive(&archive_path, &extract_dir)?;
 
     let source_bin_dir = find_extracted_bin_dir(&extract_dir)?;
+    let canon_extract = fs::canonicalize(&extract_dir)
+        .map_err(|err| format!("Could not resolve extract directory: {err}"))?;
     let gui_name = if cfg!(target_os = "windows") {
         "rustune-gui.exe"
     } else {
@@ -342,17 +422,29 @@ pub fn download_and_apply_update(
 
     for bin_name in [gui_name, cli_name] {
         let src_bin = source_bin_dir.join(bin_name);
-        if !src_bin.is_file() {
+        if !src_bin.exists() || is_symlink_or_reparse(&src_bin) || !src_bin.is_file() {
             continue;
         }
+        let canon_src = fs::canonicalize(&src_bin)
+            .map_err(|err| format!("Could not resolve extracted binary: {err}"))?;
+        if !canon_src.starts_with(&canon_extract) {
+            return Err("Extracted binary escaped staging directory.".to_string());
+        }
+
         let dst_bin = target_dir.join(bin_name);
+        if is_symlink_or_reparse(&dst_bin) {
+            return Err(format!(
+                "Refusing to overwrite symlink {}",
+                dst_bin.display()
+            ));
+        }
         let bak_bin = target_dir.join(format!("{bin_name}.bak"));
         if dst_bin.exists() {
             let _ = fs::remove_file(&bak_bin);
             fs::rename(&dst_bin, &bak_bin)
                 .map_err(|err| format!("Could not back up {}: {err}", dst_bin.display()))?;
         }
-        if let Err(err) = fs::copy(&src_bin, &dst_bin) {
+        if let Err(err) = fs::copy(&canon_src, &dst_bin) {
             if bak_bin.exists() {
                 let _ = fs::rename(&bak_bin, &dst_bin);
             }
@@ -363,7 +455,6 @@ pub fn download_and_apply_update(
         }
     }
 
-    let _ = fs::remove_dir_all(&staging_dir);
     let updated_gui = target_dir.join(gui_name);
     if updated_gui.is_file() {
         Ok(updated_gui)
@@ -372,35 +463,27 @@ pub fn download_and_apply_update(
     }
 }
 
-fn download_https_to_file(url: &str, dest: &Path) -> Result<(), String> {
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let dest_str = dest.to_string_lossy();
-    let output = quiet_command(curl_bin)
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--max-time",
-            "120",
-            "--output",
-            dest_str.as_ref(),
-            "--",
-            url,
-        ])
-        .output()
-        .map_err(|err| format!("Could not run {curl_bin}: {err}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.lines().last().unwrap_or("download failed").trim();
-        return Err(format!("Download failed for {url}: {msg}"));
+fn validate_archive_listing(listing: &str) -> Result<(), String> {
+    for raw_line in listing.lines() {
+        let entry = raw_line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with('/')
+            || entry.starts_with('\\')
+            || entry.chars().any(|c| c.is_control())
+        {
+            return Err(format!("Unsafe archive entry path: {entry}"));
+        }
+        let normalized = entry.replace('\\', "/");
+        for comp in Path::new(&normalized).components() {
+            match comp {
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!("Unsafe archive traversal entry: {entry}"));
+                }
+                Component::Normal(_) | Component::CurDir => {}
+            }
+        }
     }
     Ok(())
 }
@@ -413,6 +496,22 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
     };
     let archive_str = archive_path.to_string_lossy();
     let dest_str = dest_dir.to_string_lossy();
+
+    let mut list_args = vec!["-t"];
+    if !cfg!(target_os = "windows") {
+        list_args.push("-z");
+    }
+    list_args.extend(["-f", archive_str.as_ref()]);
+    let list_out = quiet_command(tar_bin)
+        .args(&list_args)
+        .output()
+        .map_err(|err| format!("Could not run {tar_bin}: {err}"))?;
+    if !list_out.status.success() {
+        return Err("Could not inspect release archive entries.".to_string());
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    validate_archive_listing(&listing)?;
+
     let mut args = vec!["-x"];
     if !cfg!(target_os = "windows") {
         args.push("-z");
@@ -438,15 +537,19 @@ fn find_extracted_bin_dir(extract_dir: &Path) -> Result<PathBuf, String> {
     } else {
         "rustune"
     };
-    if extract_dir.join(target_name).is_file() {
+    let direct = extract_dir.join(target_name);
+    if direct.is_file() && !is_symlink_or_reparse(&direct) {
         return Ok(extract_dir.to_path_buf());
     }
     let entries = fs::read_dir(extract_dir)
         .map_err(|err| format!("Could not inspect extracted directory: {err}"))?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() && path.join(target_name).is_file() {
-            return Ok(path);
+        if path.is_dir() && !is_symlink_or_reparse(&path) {
+            let candidate = path.join(target_name);
+            if candidate.is_file() && !is_symlink_or_reparse(&candidate) {
+                return Ok(path);
+            }
         }
     }
     Err(format!("Extracted archive did not contain {target_name}."))
@@ -586,5 +689,27 @@ mod tests {
         };
         let err = download_and_apply_update(&info, true).expect_err("offline strict must block");
         assert!(err.contains("Offline strict"));
+    }
+
+    #[test]
+    fn rejects_tag_traversal_malformed_sha256_and_zip_slip_entries() {
+        let malicious_tag = br#"{
+            "tag_name": "v1.0.0+../../evil",
+            "html_url": "https://github.com/ZxWyvern/Rustune/releases/tag/v1.0.0",
+            "draft": false,
+            "prerelease": false
+        }"#;
+        assert!(parse_github_release_json(malicious_tag, "0.1.0").is_err());
+
+        let bad_sums = "not-a-valid-hash  rustune-v0.1.5-windows-x64-portable.zip\n";
+        assert!(parse_sha256_sums(bad_sums, "rustune-v0.1.5-windows-x64-portable.zip").is_err());
+
+        assert!(validate_archive_listing("rustune-gui.exe\nREADME.md\n").is_ok());
+        assert!(validate_archive_listing("../escape.exe\n").is_err());
+        assert!(validate_archive_listing("sub/../../escape.exe\n").is_err());
+        assert!(validate_archive_listing("/etc/passwd\n").is_err());
+        assert!(validate_archive_listing("C:\\Windows\\System32\\evil.dll\n").is_err());
+
+        assert!(open_release_page("https://github.com/ZxWyvern/Rustune/releases/../evil").is_err());
     }
 }
