@@ -14,7 +14,7 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Element, Length, Task, Theme};
 use rustune_audio::{AudioCommand, AudioEngine, PlaybackState};
-use rustune_core::{AudioPlayer, RepeatMode, Track};
+use rustune_core::{AudioPlayer, Playlist, PlaylistSource, RepeatMode, Track};
 use rustune_downloader::{sanitize_filename, validate_youtube_url};
 use rustune_library::{scan_directory, LibraryDb};
 use rustune_stats::{compute_summary, smart_shuffle, SmartShuffleConfig};
@@ -26,6 +26,7 @@ use crate::theme::{needs_dark_scrim, parse_hex_rgb};
 pub enum View {
     Home,
     Search,
+    Playlists,
     Stats,
     Downloads,
     Artists,
@@ -53,6 +54,9 @@ pub enum Message {
     RunScan,
     UrlInputChanged(String),
     ValidateUrl,
+    PlaylistNameChanged(String),
+    CreatePlaylist,
+    AddCurrentToPlaylist(String),
 }
 
 /// Root Iced application state.
@@ -61,6 +65,7 @@ pub struct RustuneApp {
     engine: AudioEngine,
     tracks: Vec<Track>,
     search_results: Vec<Track>,
+    playlists: Vec<Playlist>,
     current_index: Option<usize>,
     view: View,
     show_queue: bool,
@@ -72,6 +77,7 @@ pub struct RustuneApp {
     volume: f32,
     search_query: String,
     scan_root: String,
+    playlist_name_input: String,
     url_input: String,
     status_message: String,
     url_validation_status: Option<(bool, String)>,
@@ -84,20 +90,36 @@ impl Default for RustuneApp {
 }
 
 impl RustuneApp {
-    /// Initializes the GUI with an in-memory library seeded with sample tracks.
+    /// Initializes the GUI with a persistent local SQLite library (`rustune_library.db`),
+    /// falling back to an in-memory database if disk storage is unavailable.
     pub fn new() -> Self {
-        let db = LibraryDb::open_in_memory().expect("in-memory SQLite library should initialize");
-        let samples = demo_tracks();
-        for track in &samples {
-            let _ = db.upsert_track(track);
-        }
-        let tracks = db.list_tracks(0, 500).unwrap_or(samples);
+        let (db, storage_label) = match LibraryDb::open(std::path::Path::new("rustune_library.db"))
+        {
+            Ok(db) => (db, "rustune_library.db"),
+            Err(_) => (
+                LibraryDb::open_in_memory().expect("in-memory SQLite library should initialize"),
+                "in-memory",
+            ),
+        };
+
+        let existing = db.list_tracks(0, 500).unwrap_or_default();
+        let tracks = if existing.is_empty() {
+            let samples = demo_tracks();
+            for track in &samples {
+                let _ = db.upsert_track(track);
+            }
+            db.list_tracks(0, 500).unwrap_or(samples)
+        } else {
+            existing
+        };
+        let playlists = db.list_playlists().unwrap_or_default();
         let current_index = if tracks.is_empty() { None } else { Some(0) };
 
         Self {
             db,
             engine: AudioEngine::new(),
             search_results: tracks.clone(),
+            playlists,
             tracks,
             current_index,
             view: View::Home,
@@ -110,8 +132,9 @@ impl RustuneApp {
             volume: 0.75,
             search_query: String::new(),
             scan_root: String::new(),
+            playlist_name_input: String::new(),
             url_input: String::new(),
-            status_message: "Ready (Offline Strict mode enabled · demo library loaded)".to_string(),
+            status_message: format!("Ready (Offline Strict enabled · storage: {storage_label})"),
             url_validation_status: None,
         }
     }
@@ -317,6 +340,51 @@ impl RustuneApp {
                     }
                 }
             }
+            Message::PlaylistNameChanged(name) => {
+                self.playlist_name_input = name;
+            }
+            Message::CreatePlaylist => {
+                let name = self.playlist_name_input.trim().to_string();
+                if name.is_empty() {
+                    self.status_message = "Enter a playlist name first.".to_string();
+                } else {
+                    let now_ms = now_epoch_ms();
+                    let playlist = Playlist {
+                        id: format!("pl-{now_ms}"),
+                        name: name.clone(),
+                        description: None,
+                        source: PlaylistSource::Local,
+                        track_ids: Vec::new(),
+                        created_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                    };
+                    match self.db.create_playlist(&playlist) {
+                        Ok(()) => {
+                            self.playlist_name_input.clear();
+                            self.playlists = self.db.list_playlists().unwrap_or_default();
+                            self.status_message = format!("Created playlist '{name}'.");
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Failed to create playlist: {err}");
+                        }
+                    }
+                }
+            }
+            Message::AddCurrentToPlaylist(playlist_id) => {
+                if let Some(track) = self.current_track().cloned() {
+                    match self.db.add_track_to_playlist(&playlist_id, &track.id) {
+                        Ok(()) => {
+                            self.playlists = self.db.list_playlists().unwrap_or_default();
+                            self.status_message = format!("Added '{}' to playlist.", track.title);
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Failed to add track: {err}");
+                        }
+                    }
+                } else {
+                    self.status_message = "Select a track first.".to_string();
+                }
+            }
         }
         Task::none()
     }
@@ -403,6 +471,7 @@ impl RustuneApp {
                 .color(Color::from_rgb8(161, 161, 170)),
             nav_btn("Home", View::Home),
             nav_btn("Search (FTS5)", View::Search),
+            nav_btn("Playlists", View::Playlists),
             nav_btn("Stats", View::Stats),
             nav_btn("Download Manager", View::Downloads),
             text("AUTO-ORGANIZED")
@@ -434,6 +503,7 @@ impl RustuneApp {
         let body: Element<'_, Message> = match self.view {
             View::Home => self.view_home(ambient),
             View::Search => self.view_search(),
+            View::Playlists => self.view_playlists(),
             View::Stats => self.view_stats(),
             View::Downloads => self.view_downloads(),
             View::Artists => self.view_grouped(true),
@@ -580,6 +650,51 @@ impl RustuneApp {
             text("Instant FTS5 Search").size(22),
             input,
             scrollable(list).height(Length::Fill),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    fn view_playlists(&self) -> Element<'_, Message> {
+        let create_bar = row![
+            text_input("New playlist name...", &self.playlist_name_input)
+                .on_input(Message::PlaylistNameChanged)
+                .padding(8)
+                .width(Length::Fill),
+            button(text("Create Playlist").size(12))
+                .padding([8, 14])
+                .on_press(Message::CreatePlaylist),
+        ]
+        .spacing(8);
+
+        let list: Element<'_, Message> = if self.playlists.is_empty() {
+            text("No custom playlists yet. Create one above to organize your library.")
+                .size(13)
+                .color(Color::from_rgb8(161, 161, 170))
+                .into()
+        } else {
+            let col = self
+                .playlists
+                .iter()
+                .fold(Column::new().spacing(8), |c, pl| {
+                    let pid = pl.id.clone();
+                    c.push(
+                        row![
+                            stat_card(pl.name.clone(), format!("{} track(s)", pl.track_ids.len())),
+                            button(text("+ Current Track").size(12))
+                                .padding([10, 12])
+                                .on_press(Message::AddCurrentToPlaylist(pid)),
+                        ]
+                        .spacing(8),
+                    )
+                });
+            scrollable(col).height(Length::Fill).into()
+        };
+
+        column![
+            text("Custom Playlists (Persisted in SQLite)").size(22),
+            create_bar,
+            list,
         ]
         .spacing(12)
         .into()
