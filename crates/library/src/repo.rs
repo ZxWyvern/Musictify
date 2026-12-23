@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -308,6 +309,101 @@ impl LibraryDb {
             events.push(row?);
         }
         Ok(events)
+    }
+
+    /// Returns `true` if either `tracks` or `play_history` contains at least one row.
+    pub fn has_any_tracks_or_history(&self) -> Result<bool, LibraryError> {
+        let conn = self.lock_conn()?;
+        let has_track: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM tracks)", [], |r| r.get(0))?;
+        if has_track {
+            return Ok(true);
+        }
+        let has_event: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM play_history)", [], |r| {
+                r.get(0)
+            })?;
+        Ok(has_event)
+    }
+
+    /// Merges missing `play_history` stats from an older `legacy_db_path` into
+    /// this database, matching tracks by ID first and falling back to
+    /// `file_path` or `(title, artist)` if tracks were rescanned with new IDs.
+    pub fn merge_play_history_from(&self, legacy_db_path: &Path) -> Result<usize, LibraryError> {
+        if !legacy_db_path.is_file() {
+            return Ok(0);
+        }
+        let legacy = LibraryDb::open(legacy_db_path)?;
+        let legacy_events = legacy.list_play_events(50_000)?;
+        if legacy_events.is_empty() {
+            return Ok(0);
+        }
+        let legacy_tracks = legacy.list_tracks(0, 50_000)?;
+        let legacy_by_id: HashMap<&str, &Track> =
+            legacy_tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+
+        let local_tracks = self.list_tracks(0, 50_000)?;
+        let local_ids: std::collections::HashSet<&str> =
+            local_tracks.iter().map(|t| t.id.as_str()).collect();
+        let local_by_path: HashMap<&str, &str> = local_tracks
+            .iter()
+            .map(|t| (t.file_path.as_str(), t.id.as_str()))
+            .collect();
+        let local_by_meta: HashMap<(String, String), &str> = local_tracks
+            .iter()
+            .map(|t| {
+                (
+                    (t.title.to_lowercase(), t.artist.to_lowercase()),
+                    t.id.as_str(),
+                )
+            })
+            .collect();
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let mut inserted = 0usize;
+        for ev in &legacy_events {
+            let target_track_id = if local_ids.contains(ev.track_id.as_str()) {
+                Some(ev.track_id.as_str())
+            } else if let Some(leg_track) = legacy_by_id.get(ev.track_id.as_str()) {
+                local_by_path
+                    .get(leg_track.file_path.as_str())
+                    .copied()
+                    .or_else(|| {
+                        local_by_meta
+                            .get(&(
+                                leg_track.title.to_lowercase(),
+                                leg_track.artist.to_lowercase(),
+                            ))
+                            .copied()
+                    })
+            } else {
+                None
+            };
+
+            let Some(resolved_track_id) = target_track_id else {
+                continue;
+            };
+
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO play_history
+                    (id, track_id, artist, started_at_ms, listened_ms, duration_ms, completed, skipped)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    ev.id,
+                    resolved_track_id,
+                    ev.artist,
+                    ev.started_at_ms,
+                    ev.listened_ms as i64,
+                    ev.duration_ms as i64,
+                    i64::from(ev.completed),
+                    i64::from(ev.skipped),
+                ],
+            )?;
+            inserted += changed;
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
 
     /// Adds or updates a download item in `download_queue`.

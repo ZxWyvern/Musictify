@@ -212,6 +212,27 @@ impl RustuneApp {
         if let Err(err) = db.reconcile_library_paths(&known_roots) {
             tracing::warn!(error = %err, "could not reconcile library paths");
         }
+        if db.list_play_events(1).is_ok_and(|events| events.is_empty()) {
+            for candidate in crate::paths::legacy_candidate_dirs(&paths.data_dir) {
+                let legacy_db = candidate.join(crate::paths::DEFAULT_DB_FILE);
+                if legacy_db.is_file() {
+                    match db.merge_play_history_from(&legacy_db) {
+                        Ok(count) if count > 0 => {
+                            tracing::info!(
+                                count,
+                                source = %legacy_db.display(),
+                                "migrated listening stats from legacy database"
+                            );
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(error = %err, source = %legacy_db.display(), "could not merge legacy stats");
+                        }
+                    }
+                }
+            }
+        }
 
         let tracks: Vec<Track> = db
             .list_tracks(0, 500)

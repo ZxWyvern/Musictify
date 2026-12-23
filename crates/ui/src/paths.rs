@@ -15,6 +15,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rustune_library::LibraryDb;
+
 use crate::hot_reload::DEFAULT_THEME_FILE;
 use crate::importer::LOCAL_BIN_DIR;
 use crate::settings::{self, DEFAULT_DOWNLOAD_DIR, DEFAULT_SETTINGS_FILE};
@@ -116,7 +118,9 @@ pub fn default_data_dir() -> PathBuf {
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn legacy_candidate_dirs(data_dir: &Path) -> Vec<PathBuf> {
+/// Returns candidate legacy directories (working dir, exe dir, and sibling
+/// `rustune-*` portable folders sorted newest-modified first).
+pub fn legacy_candidate_dirs(data_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push_unique = |p: PathBuf| {
         if p != data_dir && !dirs.contains(&p) {
@@ -178,7 +182,12 @@ pub fn migrate_from_candidates(paths: &AppPaths, candidates: &[PathBuf]) {
             continue;
         }
 
-        if !paths.db_path.exists() && legacy_db.is_file() {
+        let db_needs_migration = !paths.db_path.exists()
+            || LibraryDb::open(&paths.db_path)
+                .map(|db| !db.has_any_tracks_or_history().unwrap_or(true))
+                .unwrap_or(false);
+
+        if db_needs_migration && legacy_db.is_file() {
             if let Err(err) = fs::copy(&legacy_db, &paths.db_path) {
                 tracing::warn!(error = %err, "could not migrate legacy library database");
             } else {

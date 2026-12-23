@@ -92,6 +92,40 @@ mod tests {
     }
 
     #[test]
+    fn merge_play_history_from_legacy_db_matches_rescanned_tracks() {
+        let dir = tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy.db");
+        let current_path = dir.path().join("current.db");
+
+        let legacy_db = LibraryDb::open(&legacy_path).unwrap();
+        let old_track = sample_track("old-id", "One More Time", "Daft Punk", "daft.flac");
+        legacy_db.upsert_track(&old_track).unwrap();
+        legacy_db
+            .record_play_event(&PlayEvent {
+                id: "ev-1".to_string(),
+                track_id: "old-id".to_string(),
+                artist: "Daft Punk".to_string(),
+                started_at_ms: 1_700_000_000_000,
+                listened_ms: 120_000,
+                duration_ms: 210_000,
+                completed: true,
+                skipped: false,
+            })
+            .unwrap();
+
+        let current_db = LibraryDb::open(&current_path).unwrap();
+        assert!(!current_db.has_any_tracks_or_history().unwrap());
+        let new_track = sample_track("new-id", "One More Time", "Daft Punk", "daft.flac");
+        current_db.upsert_track(&new_track).unwrap();
+
+        let merged = current_db.merge_play_history_from(&legacy_path).unwrap();
+        assert_eq!(merged, 1);
+        let events = current_db.list_play_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].track_id, "new-id");
+    }
+
+    #[test]
     fn fts5_prefix_search_and_artist_normalization() {
         let db = LibraryDb::open_in_memory().unwrap();
         db.upsert_track(&sample_track(
