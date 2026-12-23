@@ -1,3 +1,5 @@
+use std::fmt;
+
 use rustune_core::{CoreError, CoreResult, SecretStore};
 
 use crate::cookies::filter_youtube_cookies;
@@ -15,6 +17,14 @@ music.youtube.com and .youtube.com cookies stored in your OS keyring.";
 /// Secrets are never written to disk by this service.
 pub struct YtMusicSync {
     secret_store: Box<dyn SecretStore>,
+}
+
+impl fmt::Debug for YtMusicSync {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YtMusicSync")
+            .field("secret_store", &"<redacted>")
+            .finish()
+    }
 }
 
 impl YtMusicSync {
@@ -43,7 +53,10 @@ impl YtMusicSync {
 
     /// Returns `true` if a YouTube Music session cookie entry exists in the keyring.
     pub fn has_session(&self) -> CoreResult<bool> {
-        Ok(self.secret_store.get_secret(SESSION_COOKIES_KEY)?.is_some())
+        Ok(self
+            .secret_store
+            .get_secret(SESSION_COOKIES_KEY)?
+            .is_some_and(|s| !s.trim().is_empty()))
     }
 
     /// Deletes any stored YouTube Music session cookies from the keyring.

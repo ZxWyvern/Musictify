@@ -8,22 +8,33 @@ fn is_allowed_domain(domain: &str) -> bool {
         .any(|allowed| normalized == *allowed)
 }
 
+fn has_forbidden_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() && c != '\t')
+}
+
 /// Filters raw cookies in either Netscape cookie-file format or HTTP `Cookie:` header format.
 ///
 /// For Netscape lines (7 tab-separated columns), keeps ONLY rows whose domain column is
 /// strictly `music.youtube.com` or `.youtube.com` and drops all other domains immediately.
 ///
-/// For HTTP header lines (`name=value; name2=value2`), keeps the header only if it does not
-/// carry an explicit disallowed `domain=` attribute.
+/// For HTTP header lines (`name=value; name2=value2`), keeps the header only if every
+/// explicit `domain=` attribute (if any) matches the YouTube Music allowlist.
 ///
 /// Returns the sanitized cookie payload (empty string if nothing survived filtering).
 pub fn filter_youtube_cookies(raw_netscape_or_header: &str) -> String {
+    let is_netscape_payload = raw_netscape_or_header.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.contains('\t')
+            || trimmed.starts_with("# Netscape")
+            || trimmed.starts_with("# HTTP Cookie")
+            || trimmed.starts_with("#HttpOnly_")
+    });
+
     let mut kept_lines: Vec<String> = Vec::new();
-    let mut saw_netscape = false;
 
     for line in raw_netscape_or_header.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || has_forbidden_control_chars(trimmed) {
             continue;
         }
 
@@ -40,23 +51,23 @@ pub fn filter_youtube_cookies(raw_netscape_or_header: &str) -> String {
 
         let cols: Vec<&str> = effective.split('\t').collect();
         if cols.len() >= 7 {
-            saw_netscape = true;
             let domain = cols[0];
-            if is_allowed_domain(domain) {
+            let name = cols[5].trim();
+            if !name.is_empty() && is_allowed_domain(domain) {
                 kept_lines.push(format!("{prefix}{effective}"));
             }
             continue;
         }
 
-        // If this input is not Netscape-formatted, treat it as an HTTP Cookie header line.
-        if !saw_netscape {
+        // Never fall back to HTTP header parsing for malformed Netscape payloads.
+        if !is_netscape_payload && !effective.contains('\t') {
             let header_value = effective
                 .strip_prefix("Cookie:")
                 .or_else(|| effective.strip_prefix("cookie:"))
                 .unwrap_or(effective)
                 .trim();
 
-            let mut explicit_domain: Option<String> = None;
+            let mut domain_ok = true;
             let mut pairs: Vec<&str> = Vec::new();
             for part in header_value.split(';') {
                 let p = part.trim();
@@ -64,18 +75,20 @@ pub fn filter_youtube_cookies(raw_netscape_or_header: &str) -> String {
                     continue;
                 }
                 if let Some((k, v)) = p.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("domain") {
-                        explicit_domain = Some(v.trim().to_string());
+                    let key = k.trim();
+                    if key.is_empty() || key.chars().any(char::is_whitespace) {
+                        continue;
+                    }
+                    if key.eq_ignore_ascii_case("domain") {
+                        if !is_allowed_domain(v) {
+                            domain_ok = false;
+                            break;
+                        }
                         continue;
                     }
                     pairs.push(p);
                 }
             }
-
-            let domain_ok = match explicit_domain {
-                Some(ref d) => is_allowed_domain(d),
-                None => true,
-            };
 
             if domain_ok && !pairs.is_empty() {
                 kept_lines.push(pairs.join("; "));
@@ -123,5 +136,22 @@ music.youtube.com\tFALSE\t/\tTRUE\t1800000000\t__Secure-3PAPISID\tytm-secret
     fn drops_all_unrelated_cookies() {
         let raw = ".facebook.com\tTRUE\t/\tTRUE\t1800000000\tc_user\t123\n";
         assert!(filter_youtube_cookies(raw).is_empty());
+    }
+
+    #[test]
+    fn blocks_malformed_netscape_fallback_and_multi_domain_header_bypass() {
+        // Malformed 4-column Netscape line for .google.com must not fall back to HTTP header mode.
+        let malformed_netscape = ".google.com\tTRUE\tSID\tgoogle-secret\n\
+            music.youtube.com\tTRUE\t/\tTRUE\t1800000000\tSAPISID\tyt-secret";
+        let out = filter_youtube_cookies(malformed_netscape);
+        assert!(!out.contains("google-secret"));
+        assert!(out.contains("yt-secret"));
+
+        // Second allowed Domain= must not override an earlier disallowed Domain=.
+        let multi_domain = "Cookie: SID=secret; Domain=.google.com; Domain=.youtube.com";
+        assert!(filter_youtube_cookies(multi_domain).is_empty());
+
+        // Control characters / NUL bytes must be dropped.
+        assert!(filter_youtube_cookies("Cookie: SAPISID=abc\0def").is_empty());
     }
 }

@@ -8,9 +8,10 @@
 //! formats that can no longer be decoded.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use rustune_core::normalizer::split_artists;
 use rustune_core::Track;
 
@@ -102,16 +103,29 @@ fn reconcile_tx(tx: &Transaction<'_>, roots: &[PathBuf]) -> Result<usize, rusqli
 
         let merged = merge_group(&group);
         let keeper_id = merged.id.clone();
+        let mut donor_yt_video_id = read_track_yt_video_id_tx(tx, &keeper_id)?;
 
         for entry in &group {
             if entry.track.id == keeper_id {
                 continue;
+            }
+            if donor_yt_video_id.is_none() {
+                donor_yt_video_id = read_track_yt_video_id_tx(tx, &entry.track.id)?;
             }
             repoint_track_references_tx(tx, &entry.track.id, &keeper_id)?;
             delete_track_row_tx(tx, &entry.track.id)?;
         }
 
         update_track_row_tx(tx, &merged)?;
+        if let Some(yt_id) = donor_yt_video_id {
+            tx.execute(
+                "UPDATE tracks SET yt_video_id = ?2
+                 WHERE id = ?1
+                   AND yt_video_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM tracks WHERE yt_video_id = ?2)",
+                params![keeper_id, yt_id],
+            )?;
+        }
         replace_track_artists_tx(tx, &keeper_id, &merged.artist)?;
         changed += group.len().max(1);
     }
@@ -263,8 +277,8 @@ fn update_track_row_tx(tx: &Transaction<'_>, track: &Track) -> Result<(), rusqli
             track.artist,
             track.album,
             track.file_path,
-            track.duration_ms as i64,
-            track.file_size_bytes as i64,
+            track.duration_ms.min(i64::MAX as u64) as i64,
+            track.file_size_bytes.min(i64::MAX as u64) as i64,
             track.modified_at_ms,
             track.format,
             track.content_hash,
@@ -295,6 +309,19 @@ fn replace_track_artists_tx(
     Ok(())
 }
 
+fn read_track_yt_video_id_tx(
+    tx: &Transaction<'_>,
+    track_id: &str,
+) -> Result<Option<String>, rusqlite::Error> {
+    tx.query_row(
+        "SELECT yt_video_id FROM tracks WHERE id = ?1",
+        params![track_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
 fn repoint_track_references_tx(
     tx: &Transaction<'_>,
     from_id: &str,
@@ -314,6 +341,17 @@ fn repoint_track_references_tx(
     tx.execute(
         "UPDATE play_history SET track_id = ?2 WHERE track_id = ?1",
         params![from_id, to_id],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO track_lyrics (track_id, synced_lrc, plain_lyrics, source, fetched_at_ms)
+         SELECT ?2, synced_lrc, plain_lyrics, source, fetched_at_ms
+         FROM track_lyrics
+         WHERE track_id = ?1",
+        params![from_id, to_id],
+    )?;
+    tx.execute(
+        "DELETE FROM track_lyrics WHERE track_id = ?1",
+        params![from_id],
     )?;
     Ok(())
 }
@@ -346,10 +384,24 @@ fn has_supported_extension(file_path: &str) -> bool {
 /// Resolves an existing relative track path against known roots, preferring
 /// the most specific root when the file exists under more than one.
 fn resolve_relative_path(file_path: &str, roots: &[PathBuf]) -> Option<String> {
+    if file_path.contains('\0')
+        || Path::new(file_path).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+
     let mut best: Option<(usize, String)> = None;
     for root in roots {
         let candidate = root.join(file_path);
-        if !candidate.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
         let candidate_norm = normalize_slashes(&candidate.to_string_lossy());

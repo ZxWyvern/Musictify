@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -79,24 +79,32 @@ pub fn extract_yt_video_id(raw_url: &str) -> Result<String, DownloadError> {
     })
 }
 
+fn is_valid_yt_video_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn extract_id_from_url(url: &Url) -> Option<String> {
     let host = url.host_str()?;
     if host == "youtu.be" {
         let seg = url.path_segments()?.next()?;
-        if !seg.is_empty() {
+        if is_valid_yt_video_id(seg) {
             return Some(seg.to_string());
         }
     }
     if let Some((_, v)) = url.query_pairs().find(|(k, _)| k == "v") {
         let val = v.trim();
-        if !val.is_empty() {
+        if is_valid_yt_video_id(val) {
             return Some(val.to_string());
         }
     }
     let mut segs = url.path_segments()?;
     if matches!(segs.next(), Some("shorts" | "embed")) {
         let id = segs.next()?;
-        if !id.is_empty() {
+        if is_valid_yt_video_id(id) {
             return Some(id.to_string());
         }
     }
@@ -122,6 +130,7 @@ pub struct DownloadQueueWorker {
     config: QueueConfig,
     paused: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    state_notify: Arc<Notify>,
     seen_ids: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -136,6 +145,7 @@ impl DownloadQueueWorker {
             config: clamped,
             paused: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(Notify::new()),
             seen_ids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -146,10 +156,12 @@ impl DownloadQueueWorker {
 
     pub fn resume(&self) {
         self.paused.store(false, Ordering::Release);
+        self.state_notify.notify_waiters();
     }
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.state_notify.notify_waiters();
     }
 
     /// Clears a prior cancellation signal before starting a new batch.
@@ -202,14 +214,51 @@ impl DownloadQueueWorker {
         jobs: Vec<QueuedDownload>,
         executor: Arc<E>,
     ) -> Vec<DownloadJobResult> {
+        if self.config.offline_strict || !self.config.consent_accepted {
+            let reason = if self.config.offline_strict {
+                DownloadError::OfflineStrict.to_string()
+            } else {
+                DownloadError::ConsentRequired.to_string()
+            };
+            let mut seen = self.seen_ids.lock().await;
+            return jobs
+                .into_iter()
+                .map(|job| {
+                    seen.remove(&job.video_id);
+                    DownloadJobResult {
+                        video_id: job.video_id,
+                        url: job.url,
+                        attempts: 0,
+                        succeeded: false,
+                        error: Some(reason.clone()),
+                    }
+                })
+                .collect();
+        }
+
         let semaphore = Arc::new(Semaphore::new(self.config.max_concurrency));
         let mut set = JoinSet::new();
 
         for job in jobs {
+            if let Err(err) = validate_youtube_url(&job.url) {
+                self.seen_ids.lock().await.remove(&job.video_id);
+                set.spawn(async move {
+                    DownloadJobResult {
+                        video_id: job.video_id,
+                        url: job.url,
+                        attempts: 0,
+                        succeeded: false,
+                        error: Some(err.to_string()),
+                    }
+                });
+                continue;
+            }
+
             let sem = Arc::clone(&semaphore);
             let exec = Arc::clone(&executor);
             let paused = Arc::clone(&self.paused);
             let cancelled = Arc::clone(&self.cancelled);
+            let notify = Arc::clone(&self.state_notify);
             let seen_ids = Arc::clone(&self.seen_ids);
             let cfg = self.config;
 
@@ -231,7 +280,10 @@ impl DownloadQueueWorker {
 
                 while attempts < max_attempts {
                     while paused.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire) {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        tokio::select! {
+                            () = notify.notified() => {}
+                            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
                     }
                     if cancelled.load(Ordering::Acquire) {
                         // Allow cancelled jobs to be re-enqueued after `reset_cancel()`.
@@ -274,7 +326,10 @@ impl DownloadQueueWorker {
                                     cfg.backoff_base_ms,
                                     cfg.backoff_max_ms,
                                 );
-                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                                tokio::select! {
+                                    () = notify.notified() => {}
+                                    () = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                                }
                             }
                         }
                     }
@@ -551,5 +606,37 @@ mod tests {
             .unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].video_id, "clean1");
+    }
+
+    #[tokio::test]
+    async fn process_all_blocks_offline_strict_unconsented_and_disallowed_urls() {
+        let exec = Arc::new(ToggleFailExecutor {
+            should_fail: AtomicBool::new(false),
+        });
+        let job = QueuedDownload {
+            url: "http://evil.com/watch?v=bad".to_string(),
+            video_id: "bad".to_string(),
+        };
+
+        let offline_worker = DownloadQueueWorker::new(QueueConfig::default());
+        let res = offline_worker
+            .process_all(vec![job.clone()], Arc::clone(&exec))
+            .await;
+        assert_eq!(res.len(), 1);
+        assert!(!res[0].succeeded);
+        assert_eq!(res[0].attempts, 0);
+
+        let permissive_worker = DownloadQueueWorker::new(QueueConfig {
+            offline_strict: false,
+            consent_accepted: true,
+            ..QueueConfig::default()
+        });
+        let res = permissive_worker.process_all(vec![job], exec).await;
+        assert_eq!(res.len(), 1);
+        assert!(!res[0].succeeded);
+        assert_eq!(res[0].attempts, 0);
+
+        assert!(extract_yt_video_id("https://youtu.be/..").is_err());
+        assert!(extract_yt_video_id("https://music.youtube.com/watch?v=../../evil").is_err());
     }
 }

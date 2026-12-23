@@ -13,13 +13,13 @@ const ALLOWED_HOSTS: &[&str] = &[
 // `&` is intentionally allowed: it is a normal query separator in YouTube
 // share URLs (`watch?v=...&list=...`). Commands are always invoked via argv
 // without a shell, so shell metacharacters do not create injection risk.
-const FORBIDDEN_CHARS: &[char] = &[';', '|', '$', '`', '>', '<', '\n', '\r', '\0'];
+const FORBIDDEN_CHARS: &[char] = &[';', '|', '$', '`', '>', '<', '\\', '\n', '\r', '\0'];
 
 /// Strictly validates a YouTube or YouTube Music URL.
 ///
 /// Enforces:
-/// - No ASCII control or shell-dangerous characters
-/// - `https` scheme only
+/// - No control or shell-dangerous characters (including backslash)
+/// - `https` scheme only and standard port (443 or omitted)
 /// - Host in the exact YouTube allowlist (case-insensitive)
 /// - No embedded userinfo (`user:pass@host`)
 pub fn validate_youtube_url(raw: &str) -> Result<Url, DownloadError> {
@@ -30,7 +30,7 @@ pub fn validate_youtube_url(raw: &str) -> Result<Url, DownloadError> {
 
     if trimmed
         .chars()
-        .any(|c| c.is_ascii_control() || FORBIDDEN_CHARS.contains(&c))
+        .any(|c| c.is_control() || FORBIDDEN_CHARS.contains(&c))
     {
         return Err(DownloadError::ForbiddenCharacters);
     }
@@ -39,6 +39,14 @@ pub fn validate_youtube_url(raw: &str) -> Result<Url, DownloadError> {
 
     if parsed.scheme() != "https" {
         return Err(DownloadError::DisallowedScheme(parsed.scheme().to_string()));
+    }
+
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            return Err(DownloadError::InvalidUrl(format!(
+                "disallowed port {port}; only standard HTTPS port 443 is permitted"
+            )));
+        }
     }
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -110,9 +118,12 @@ mod tests {
             "https://youtube.com/watch?v=abc\nwhoami",
             "https://youtube.com/watch?v=abc>out.txt",
             "https://user:pass@youtube.com/watch?v=abc",
+            "https://youtube.com:8443/watch?v=abc",
+            "https://youtube.com\\@evil.com/watch?v=abc",
         ];
         for raw in bad {
             assert!(validate_youtube_url(raw).is_err(), "should reject {raw}");
         }
+        assert!(validate_youtube_url("https://music.youtube.com:443/watch?v=abc").is_ok());
     }
 }

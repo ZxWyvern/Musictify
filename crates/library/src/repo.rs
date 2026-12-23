@@ -42,7 +42,7 @@ impl LibraryDb {
     /// Returns a paginated list of tracks ordered by title ascending.
     pub fn list_tracks(&self, offset: usize, limit: usize) -> Result<Vec<Track>, LibraryError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, title, artist, album, file_path, duration_ms,
                     file_size_bytes, modified_at_ms, format, content_hash, added_at_ms, genre
              FROM tracks
@@ -50,7 +50,9 @@ impl LibraryDb {
              LIMIT ?1 OFFSET ?2",
         )?;
 
-        let rows = stmt.query_map(params![limit as i64, offset as i64], row_to_track)?;
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![sql_limit, sql_offset], row_to_track)?;
         let mut tracks = Vec::new();
         for row in rows {
             let mut track = row?;
@@ -68,7 +70,7 @@ impl LibraryDb {
         }
 
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT t.id, t.title, t.artist, t.album, t.file_path, t.duration_ms,
                     t.file_size_bytes, t.modified_at_ms, t.format, t.content_hash, t.added_at_ms, t.genre
              FROM tracks_fts f
@@ -78,7 +80,8 @@ impl LibraryDb {
              LIMIT ?2",
         )?;
 
-        let rows = stmt.query_map(params![fts_query, limit as i64], row_to_track)?;
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![fts_query, sql_limit], row_to_track)?;
         let mut tracks = Vec::new();
         for row in rows {
             let mut track = row?;
@@ -131,25 +134,24 @@ impl LibraryDb {
         playlist_id: &str,
         track_id: &str,
     ) -> Result<(), LibraryError> {
-        let conn = self.lock_conn()?;
-        let next_pos: i64 = conn.query_row(
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let next_pos: i64 = tx.query_row(
             "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
             params![playlist_id],
             |r| r.get(0),
         )?;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        conn.execute(
+        let now_ms = now_epoch_ms();
+        tx.execute(
             "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
             params![playlist_id, track_id, next_pos, now_ms],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE playlists SET updated_at_ms = ?2 WHERE id = ?1",
             params![playlist_id, now_ms],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -171,12 +173,14 @@ impl LibraryDb {
 
     /// Deletes a playlist and its membership rows (tracks stay in the library).
     pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), LibraryError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
             params![playlist_id],
         )?;
-        conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        tx.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -186,15 +190,17 @@ impl LibraryDb {
         playlist_id: &str,
         track_id: &str,
     ) -> Result<(), LibraryError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
             params![playlist_id, track_id],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE playlists SET updated_at_ms = ?2 WHERE id = ?1",
             params![playlist_id, now_epoch_ms()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -223,7 +229,7 @@ impl LibraryDb {
     /// Lists all playlists with their ordered `track_ids`.
     pub fn list_playlists(&self) -> Result<Vec<Playlist>, LibraryError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, description, source_json, created_at_ms, updated_at_ms
              FROM playlists
              ORDER BY LOWER(name) ASC, id ASC",
@@ -245,17 +251,20 @@ impl LibraryDb {
 
         let mut playlists = Vec::new();
         for row in rows {
-            let mut pl = row?;
-            let mut t_stmt = conn.prepare(
-                "SELECT track_id FROM playlist_tracks
-                 WHERE playlist_id = ?1
-                 ORDER BY position ASC",
-            )?;
+            playlists.push(row?);
+        }
+        drop(stmt);
+
+        let mut t_stmt = conn.prepare_cached(
+            "SELECT track_id FROM playlist_tracks
+             WHERE playlist_id = ?1
+             ORDER BY position ASC",
+        )?;
+        for pl in &mut playlists {
             let t_rows = t_stmt.query_map(params![pl.id], |r| r.get::<_, String>(0))?;
             for tid in t_rows {
                 pl.track_ids.push(tid?);
             }
-            playlists.push(pl);
         }
         Ok(playlists)
     }
@@ -276,8 +285,8 @@ impl LibraryDb {
                 event.track_id,
                 event.artist,
                 event.started_at_ms,
-                event.listened_ms as i64,
-                event.duration_ms as i64,
+                i64::try_from(event.listened_ms).unwrap_or(i64::MAX),
+                i64::try_from(event.duration_ms).unwrap_or(i64::MAX),
                 i64::from(event.completed),
                 i64::from(event.skipped)
             ],
@@ -288,14 +297,15 @@ impl LibraryDb {
     /// Returns up to `limit` most recent playback events ordered newest first.
     pub fn list_play_events(&self, limit: usize) -> Result<Vec<PlayEvent>, LibraryError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, track_id, artist, started_at_ms, listened_ms, duration_ms, completed, skipped
              FROM play_history
              ORDER BY started_at_ms DESC, id DESC
              LIMIT ?1",
         )?;
 
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![sql_limit], |row| {
             let listened_ms: i64 = row.get(4)?;
             let duration_ms: i64 = row.get(5)?;
             let completed: i64 = row.get(6)?;
@@ -402,8 +412,8 @@ impl LibraryDb {
                     resolved_track_id,
                     ev.artist,
                     ev.started_at_ms,
-                    ev.listened_ms as i64,
-                    ev.duration_ms as i64,
+                    i64::try_from(ev.listened_ms).unwrap_or(i64::MAX),
+                    i64::try_from(ev.duration_ms).unwrap_or(i64::MAX),
                     i64::from(ev.completed),
                     i64::from(ev.skipped),
                 ],
@@ -419,6 +429,11 @@ impl LibraryDb {
         let conn = self.lock_conn()?;
         let status_json = serde_json::to_string(&item.status)
             .map_err(|e| LibraryError::Core(CoreError::Serialization(e)))?;
+        let progress = if item.progress.is_finite() {
+            f64::from(item.progress.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
         conn.execute(
             "INSERT INTO download_queue
                 (id, url, target_filename, status_json, attempts, progress, created_at_ms, updated_at_ms)
@@ -435,8 +450,8 @@ impl LibraryDb {
                 item.url,
                 item.target_filename,
                 status_json,
-                item.attempts as i64,
-                f64::from(item.progress),
+                i64::from(item.attempts),
+                progress,
                 item.created_at_ms,
                 item.updated_at_ms
             ],
@@ -447,7 +462,7 @@ impl LibraryDb {
     /// Lists persisted download queue items ordered newest-first (`F-13`).
     pub fn list_download_queue(&self) -> Result<Vec<DownloadItem>, LibraryError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, url, target_filename, status_json, attempts, progress, created_at_ms, updated_at_ms
              FROM download_queue
              ORDER BY created_at_ms DESC, id DESC",
@@ -463,8 +478,12 @@ impl LibraryDb {
                 url: row.get(1)?,
                 target_filename: row.get(2)?,
                 status,
-                attempts: attempts.max(0) as u32,
-                progress: progress as f32,
+                attempts: u32::try_from(attempts.max(0)).unwrap_or(u32::MAX),
+                progress: if progress.is_finite() {
+                    (progress as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
                 created_at_ms: row.get(6)?,
                 updated_at_ms: row.get(7)?,
             })
@@ -480,7 +499,7 @@ impl LibraryDb {
     pub fn clear_completed_downloads(&self) -> Result<(), LibraryError> {
         let conn = self.lock_conn()?;
         conn.execute(
-            "DELETE FROM download_queue WHERE status_json LIKE '%\"completed\"%'",
+            "DELETE FROM download_queue WHERE json_extract(status_json, '$.state') = 'completed'",
             [],
         )?;
         Ok(())
@@ -682,7 +701,7 @@ impl LibraryStore for LibraryDb {
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
@@ -694,7 +713,7 @@ fn map_err(err: LibraryError) -> CoreError {
 }
 
 fn upsert_track_tx(tx: &Connection, track: &Track) -> Result<(), rusqlite::Error> {
-    tx.execute(
+    let mut upsert_stmt = tx.prepare_cached(
         "INSERT INTO tracks
             (id, title, artist, album, file_path, duration_ms,
              file_size_bytes, modified_at_ms, format, content_hash, added_at_ms, genre)
@@ -709,32 +728,27 @@ fn upsert_track_tx(tx: &Connection, track: &Track) -> Result<(), rusqlite::Error
              format = excluded.format,
              content_hash = excluded.content_hash,
              genre = excluded.genre",
-        params![
-            track.id,
-            track.title,
-            track.artist,
-            track.album,
-            track.file_path,
-            track.duration_ms as i64,
-            track.file_size_bytes as i64,
-            track.modified_at_ms,
-            track.format,
-            track.content_hash,
-            track.added_at_ms,
-            track.genre
-        ],
     )?;
+    upsert_stmt.execute(params![
+        track.id,
+        track.title,
+        track.artist,
+        track.album,
+        track.file_path,
+        i64::try_from(track.duration_ms).unwrap_or(i64::MAX),
+        i64::try_from(track.file_size_bytes).unwrap_or(i64::MAX),
+        track.modified_at_ms,
+        track.format,
+        track.content_hash,
+        track.added_at_ms,
+        track.genre
+    ])?;
 
-    let effective_id: String = tx.query_row(
-        "SELECT id FROM tracks WHERE file_path = ?1",
-        params![track.file_path],
-        |r| r.get(0),
-    )?;
+    let mut id_stmt = tx.prepare_cached("SELECT id FROM tracks WHERE file_path = ?1")?;
+    let effective_id: String = id_stmt.query_row(params![track.file_path], |r| r.get(0))?;
 
-    tx.execute(
-        "DELETE FROM track_artists WHERE track_id = ?1",
-        params![effective_id],
-    )?;
+    let mut del_stmt = tx.prepare_cached("DELETE FROM track_artists WHERE track_id = ?1")?;
+    del_stmt.execute(params![effective_id])?;
 
     let artists = if track.artists.is_empty() {
         split_artists(&track.artist)
@@ -742,12 +756,12 @@ fn upsert_track_tx(tx: &Connection, track: &Track) -> Result<(), rusqlite::Error
         track.artists.clone()
     };
 
+    let mut ins_artist = tx.prepare_cached(
+        "INSERT OR IGNORE INTO track_artists (track_id, artist_name, position)
+         VALUES (?1, ?2, ?3)",
+    )?;
     for (idx, artist_name) in artists.iter().enumerate() {
-        tx.execute(
-            "INSERT OR IGNORE INTO track_artists (track_id, artist_name, position)
-             VALUES (?1, ?2, ?3)",
-            params![effective_id, artist_name, idx as i64],
-        )?;
+        ins_artist.execute(params![effective_id, artist_name, idx as i64])?;
     }
 
     Ok(())
@@ -774,7 +788,7 @@ pub(crate) fn row_to_track(row: &rusqlite::Row<'_>) -> Result<Track, rusqlite::E
 }
 
 fn load_track_artists(conn: &Connection, track_id: &str) -> Result<Vec<String>, rusqlite::Error> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT artist_name FROM track_artists
          WHERE track_id = ?1
          ORDER BY position ASC",

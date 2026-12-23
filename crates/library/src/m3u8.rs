@@ -30,10 +30,13 @@ pub fn export_m3u8(playlist_name: &str, tracks: &[Track]) -> String {
     out.push_str(&format!("#PLAYLIST:{safe_name}\n"));
 
     for track in tracks {
-        let secs = (track.duration_ms / 1000) as i64;
-        let artist = track.artist.replace(['\r', '\n'], " ");
-        let title = track.title.replace(['\r', '\n'], " ");
-        let path = track.file_path.replace('\\', "/");
+        let secs = (track.duration_ms / 1000).min(i64::MAX as u64) as i64;
+        let artist = track.artist.replace(['\r', '\n', '\0'], " ");
+        let title = track.title.replace(['\r', '\n', '\0'], " ");
+        let path = track
+            .file_path
+            .replace('\\', "/")
+            .replace(['\r', '\n', '\0'], "");
         out.push_str(&format!("#EXTINF:{secs},{artist} - {title}\n"));
         out.push_str(&path);
         out.push('\n');
@@ -42,7 +45,22 @@ pub fn export_m3u8(playlist_name: &str, tracks: &[Track]) -> String {
     out
 }
 
+fn is_safe_m3u8_path(normalized_path: &str) -> bool {
+    if normalized_path.is_empty()
+        || normalized_path.contains('\0')
+        || normalized_path.contains("://")
+    {
+        return false;
+    }
+    !normalized_path
+        .split('/')
+        .any(|seg| seg == ".." || seg.chars().any(char::is_control))
+}
+
 /// Parses an `.m3u8` playlist string (tolerating CRLF/LF, comments, and blank lines).
+///
+/// Rejects entries with URI schemes (`http://`, `file://`, etc.), NUL/control characters,
+/// or `..` path traversal segments.
 pub fn parse_m3u8(content: &str) -> Vec<M3u8Entry> {
     let mut entries = Vec::new();
     let mut pending_duration: Option<i64> = None;
@@ -51,6 +69,11 @@ pub fn parse_m3u8(content: &str) -> Vec<M3u8Entry> {
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
+            continue;
+        }
+        if line == "#EXTM3U" {
+            pending_duration = None;
+            pending_title = None;
             continue;
         }
         if let Some(extinf) = line.strip_prefix("#EXTINF:") {
@@ -67,10 +90,15 @@ pub fn parse_m3u8(content: &str) -> Vec<M3u8Entry> {
         }
 
         let normalized_path = line.replace('\\', "/");
+        let dur = pending_duration.take();
+        let title = pending_title.take();
+        if !is_safe_m3u8_path(&normalized_path) {
+            continue;
+        }
         entries.push(M3u8Entry {
             path: normalized_path,
-            duration_secs: pending_duration.take(),
-            display_title: pending_title.take(),
+            duration_secs: dur,
+            display_title: title,
         });
     }
 
@@ -87,7 +115,7 @@ pub fn match_m3u8_to_library(entries: &[M3u8Entry], library_tracks: &[Track]) ->
     for track in library_tracks {
         let norm = track.file_path.replace('\\', "/").to_ascii_lowercase();
         by_path.insert(norm.clone(), track.id.as_str());
-        if let Some(name) = norm.rsplit('/').next() {
+        if let Some(name) = norm.rsplit('/').next().filter(|n| !n.is_empty()) {
             by_filename
                 .entry(name.to_string())
                 .or_insert(track.id.as_str());
@@ -97,9 +125,14 @@ pub fn match_m3u8_to_library(entries: &[M3u8Entry], library_tracks: &[Track]) ->
     let mut report = M3u8ImportReport::default();
     for entry in entries {
         let norm = entry.path.replace('\\', "/").to_ascii_lowercase();
+        if !is_safe_m3u8_path(&norm) {
+            report.unmatched_entries.push(entry.clone());
+            continue;
+        }
         let matched = by_path.get(&norm).copied().or_else(|| {
             norm.rsplit('/')
                 .next()
+                .filter(|n| !n.is_empty())
                 .and_then(|name| by_filename.get(name).copied())
         });
 
@@ -175,5 +208,33 @@ mod tests {
         assert_eq!(report.matched_track_ids, vec!["t1", "t2"]);
         assert_eq!(report.unmatched_entries.len(), 1);
         assert_eq!(report.unmatched_entries[0].path, "missing/track.mp3");
+    }
+
+    #[test]
+    fn rejects_traversal_and_remote_urls_and_strips_newline_injection() {
+        let evil_m3u8 = "\
+#EXTM3U
+#EXTINF:120,Evil
+../../etc/passwd
+https://evil.example/stream.mp3
+file:///C:/Windows/win.ini
+tracks/safe.flac
+";
+        let parsed = parse_m3u8(evil_m3u8);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, "tracks/safe.flac");
+
+        let exported = export_m3u8(
+            "My\nPlaylist",
+            &[track(
+                "1",
+                "Title\nBad",
+                "Artist",
+                "tracks/a\n#EXT.flac",
+                1000,
+            )],
+        );
+        assert!(!exported.contains("\n#EXT.flac"));
+        assert!(exported.contains("tracks/a#EXT.flac\n"));
     }
 }

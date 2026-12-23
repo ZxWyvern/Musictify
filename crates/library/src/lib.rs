@@ -302,4 +302,43 @@ mod tests {
         assert!(!ids.contains("t2"));
         assert!(!ids.contains("t3"));
     }
+
+    #[test]
+    fn clear_completed_downloads_preserves_failed_items_and_sanitizes_progress() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.enqueue_download(&DownloadItem {
+            id: "done-1".into(),
+            url: "https://music.youtube.com/watch?v=done1".into(),
+            target_filename: "done.m4a".into(),
+            status: DownloadStatus::Completed,
+            attempts: 1,
+            progress: 1.0,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        })
+        .unwrap();
+        db.enqueue_download(&DownloadItem {
+            id: "fail-1".into(),
+            url: "https://music.youtube.com/watch?v=fail1".into(),
+            target_filename: "fail.m4a".into(),
+            status: DownloadStatus::Failed {
+                reason: "postprocess not \"completed\" cleanly".into(),
+            },
+            attempts: 1,
+            progress: f32::NAN,
+            created_at_ms: 3,
+            updated_at_ms: 4,
+        })
+        .unwrap();
+
+        db.clear_completed_downloads().unwrap();
+        let remaining = db.list_download_queue().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "fail-1");
+        assert!((remaining[0].progress - 0.0).abs() < f32::EPSILON);
+
+        // Large limits must saturate safely instead of wrapping to SQLite LIMIT -1.
+        assert!(db.list_tracks(0, usize::MAX).unwrap().is_empty());
+        assert!(db.list_play_events(usize::MAX).unwrap().is_empty());
+    }
 }

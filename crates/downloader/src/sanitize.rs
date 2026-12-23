@@ -9,7 +9,19 @@ fn is_illegal_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+            '/' | '\\'
+                | ':'
+                | '*'
+                | '?'
+                | '"'
+                | '<'
+                | '>'
+                | '|'
+                | '\0'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 
@@ -49,12 +61,12 @@ pub fn sanitize_filename(raw: &str) -> String {
         trimmed.to_string()
     };
 
-    // Neutralize Windows reserved device names regardless of extension.
+    // Neutralize Windows reserved device names regardless of extension or trailing spaces.
     let (stem, ext) = match base.split_once('.') {
         Some((s, e)) => (s, Some(e)),
         None => (base.as_str(), None),
     };
-    let stem_upper = stem.to_ascii_uppercase();
+    let stem_upper = stem.trim_end().to_ascii_uppercase();
     let neutralized = if RESERVED_WINDOWS_NAMES.contains(&stem_upper.as_str()) {
         match ext {
             Some(e) if !e.is_empty() => format!("_{stem}.{e}"),
@@ -114,5 +126,13 @@ mod tests {
     #[test]
     fn falls_back_to_untitled_when_empty() {
         assert_eq!(sanitize_filename("   ...  "), "untitled");
+    }
+
+    #[test]
+    fn neutralizes_space_padded_reserved_names_and_bidi_overrides() {
+        assert_eq!(sanitize_filename("CON .mp3"), "_CON .mp3");
+        let spoofed = "song\u{202E}3pm.exe";
+        let sanitized = sanitize_filename(spoofed);
+        assert!(!sanitized.contains('\u{202E}'));
     }
 }

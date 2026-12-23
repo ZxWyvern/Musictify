@@ -79,7 +79,7 @@ impl LibraryDb {
     /// Returns the current schema version stored in `schema_meta`.
     pub fn schema_version(&self) -> Result<u32, LibraryError> {
         let conn = self.lock_conn()?;
-        Ok(read_schema_version(&conn)?)
+        read_schema_version(&conn)
     }
 
     /// Executes a sequence of versioned migrations.
@@ -101,33 +101,49 @@ impl LibraryDb {
 
             let backup_path = self.create_backup_if_file(&conn, migration.version)?;
 
-            let tx = conn.transaction()?;
-            let result = (|| -> Result<(), rusqlite::Error> {
-                tx.execute_batch(migration.sql)?;
-                tx.execute(
-                    "CREATE TABLE IF NOT EXISTS schema_meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
-                    )",
-                    [],
-                )?;
-                tx.execute(
-                    "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?1)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![migration.version.to_string()],
-                )?;
-                tx.commit()
-            })();
+            let result = {
+                let tx = conn.transaction()?;
+                let inner = (|| -> Result<(), rusqlite::Error> {
+                    tx.execute_batch(migration.sql)?;
+                    tx.execute(
+                        "CREATE TABLE IF NOT EXISTS schema_meta (
+                            key TEXT PRIMARY KEY,
+                            value TEXT NOT NULL
+                        )",
+                        [],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![migration.version.to_string()],
+                    )?;
+                    Ok(())
+                })();
+                match inner {
+                    Ok(()) => tx.commit(),
+                    Err(err) => Err(err),
+                }
+            };
 
             if let Err(err) = result {
                 if let (Some(db_path), Some(bak_path)) =
                     (self.path.as_deref(), backup_path.as_deref())
                 {
                     if bak_path.exists() {
-                        for suffix in ["-wal", "-shm"] {
-                            let _ = fs::remove_file(format!("{}{}", db_path.display(), suffix));
+                        // Release open SQLite file handles (including -wal/-shm) before restoring
+                        // so Windows file locks do not block backup restoration.
+                        if let Ok(mem_conn) = Connection::open_in_memory() {
+                            *conn = mem_conn;
                         }
-                        let _ = fs::copy(bak_path, db_path);
+                        for suffix in ["-wal", "-shm"] {
+                            let _ = fs::remove_file(append_path_suffix(db_path, suffix));
+                        }
+                        if fs::copy(bak_path, db_path).is_ok() {
+                            if let Ok(reopened) = Connection::open(db_path) {
+                                let _ = configure_conn_pragmas(&reopened, true);
+                                *conn = reopened;
+                            }
+                        }
                     }
                 }
                 return Err(LibraryError::Migration {
@@ -151,15 +167,7 @@ impl LibraryDb {
 
     fn configure_pragmas(&self, file_backed: bool) -> Result<(), LibraryError> {
         let conn = self.lock_conn()?;
-        if file_backed {
-            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
-        }
-        conn.execute_batch(
-            "PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = -16000;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        Ok(())
+        configure_conn_pragmas(&conn, file_backed)
     }
 
     fn create_backup_if_file(
@@ -173,21 +181,42 @@ impl LibraryDb {
         if !db_path.exists() {
             return Ok(None);
         }
-        let backup_name = format!("{}.bak.{version}", db_path.display());
-        let backup_path = PathBuf::from(backup_name);
+        let backup_path = append_path_suffix(db_path, &format!(".bak.{version}"));
         if backup_path.exists() {
             fs::remove_file(&backup_path)?;
         }
+        let backup_str = backup_path.to_str().ok_or_else(|| {
+            LibraryError::InvalidPath(format!(
+                "non-UTF8 database backup path is unsupported by VACUUM INTO: {}",
+                backup_path.display()
+            ))
+        })?;
         // Snapshot via VACUUM INTO so WAL pages are included consistently.
-        conn.execute(
-            "VACUUM INTO ?1",
-            params![backup_path.to_string_lossy().as_ref()],
-        )?;
+        conn.execute("VACUUM INTO ?1", params![backup_str])?;
         Ok(Some(backup_path))
     }
 }
 
-fn read_schema_version(conn: &Connection) -> Result<u32, rusqlite::Error> {
+pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn configure_conn_pragmas(conn: &Connection, file_backed: bool) -> Result<(), LibraryError> {
+    if file_backed {
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
+    }
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -16000;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(())
+}
+
+fn read_schema_version(conn: &Connection) -> Result<u32, LibraryError> {
     let table_exists: Option<String> = conn
         .query_row(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'",
@@ -208,7 +237,16 @@ fn read_schema_version(conn: &Connection) -> Result<u32, rusqlite::Error> {
         )
         .optional()?;
 
-    Ok(raw.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0))
+    match raw {
+        None => Ok(0),
+        Some(v) => v
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| LibraryError::Migration {
+                version: 0,
+                message: format!("corrupt schema_version value in schema_meta: '{v}'"),
+            }),
+    }
 }
 
 #[cfg(test)]
@@ -394,5 +432,27 @@ mod tests {
         let reopened = LibraryDb::open(&db_path).unwrap();
         assert_eq!(reopened.schema_version().unwrap(), 4);
         assert_eq!(reopened.list_tracks(0, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rejects_corrupt_database_and_corrupt_schema_meta() {
+        let dir = tempdir().unwrap();
+        let corrupt_path = dir.path().join("corrupt.db");
+        fs::write(&corrupt_path, b"not-a-sqlite-database-at-all").unwrap();
+        assert!(LibraryDb::open(&corrupt_path).is_err());
+
+        let bad_meta_path = dir.path().join("bad_meta.db");
+        {
+            let conn = Connection::open(&bad_meta_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta (key, value) VALUES ('schema_version', 'not_a_number');",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            LibraryDb::open(&bad_meta_path),
+            Err(LibraryError::Migration { .. })
+        ));
     }
 }

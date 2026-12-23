@@ -45,6 +45,7 @@ impl YtDlpArgs {
         let clean: String = format
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
+            .take(16)
             .collect::<String>()
             .to_ascii_lowercase();
         if !clean.is_empty() {
@@ -62,11 +63,14 @@ impl YtDlpArgs {
     /// Builds the argv list to pass directly to `Command::args`.
     pub fn build(&self) -> Vec<String> {
         let output_template = match &self.filename_stem {
-            Some(stem) => self
-                .output_dir
-                .join(format!("{stem}.%(ext)s"))
-                .to_string_lossy()
-                .into_owned(),
+            Some(stem) => {
+                // Escape `%` so untrusted stems cannot expand yt-dlp output templates.
+                let escaped_stem = stem.replace('%', "%%");
+                self.output_dir
+                    .join(format!("{escaped_stem}.%(ext)s"))
+                    .to_string_lossy()
+                    .into_owned()
+            }
             None => self
                 .output_dir
                 .join("%(title).100s.%(ext)s")
@@ -172,13 +176,22 @@ async fn run_command_bounded(
 
     let ((stdout_bytes, stdout_truncated), (stderr_bytes, stderr_truncated), status) =
         match tokio::time::timeout(timeout, run_future).await {
-            Ok(res) => res?,
+            Ok(Ok(parts)) => parts,
+            Ok(Err(err)) => {
+                let _ = child.kill().await;
+                return Err(DownloadError::ProcessIo(err));
+            }
             Err(_) => {
                 // Ensure the timed-out child is terminated and reaped before returning.
                 let _ = child.kill().await;
+                let timeout_label = if timeout.as_secs() > 0 {
+                    format!("{}s", timeout.as_secs())
+                } else {
+                    format!("{}ms", timeout.as_millis())
+                };
                 return Err(DownloadError::ProcessFailed {
                     code: None,
-                    stderr: format!("yt-dlp timed out after {}s", timeout.as_secs()),
+                    stderr: format!("yt-dlp timed out after {timeout_label}"),
                 });
             }
         };
@@ -226,7 +239,7 @@ where
 
     let mut captured = Vec::new();
     let mut truncated = false;
-    let mut chunk = vec![0u8; STREAM_READ_CHUNK_BYTES];
+    let mut chunk = [0u8; STREAM_READ_CHUNK_BYTES];
 
     loop {
         let n = read_chunk(&mut reader, &mut chunk).await?;
@@ -334,7 +347,7 @@ mod tests {
             "/tmp/music",
         )
         .unwrap()
-        .with_filename_stem("../../CON.track")
+        .with_filename_stem("../../CON.track%(title)s")
         .with_audio_format("opus");
 
         let argv = builder.build();
@@ -344,6 +357,8 @@ mod tests {
             "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
         );
         assert!(argv.iter().all(|a| !a.contains("..")));
+        let out_idx = argv.iter().position(|a| a == "--output").unwrap();
+        assert!(argv[out_idx + 1].contains("%%(title)s"));
     }
 
     #[test]

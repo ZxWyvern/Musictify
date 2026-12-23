@@ -7,11 +7,15 @@
 //! - Blocks network-triggered actions when Offline Strict mode is enabled or
 //!   first-use user consent has not been accepted.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::checksum::verify_sha256;
 use crate::error::DownloadError;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Official GitHub Releases endpoint for `yt-dlp` SHA-256 manifests.
 pub const OFFICIAL_RELEASES_BASE: &str =
@@ -45,7 +49,11 @@ pub fn parse_sha256_sum_for_asset(
         };
         let name = name_raw.trim_start_matches('*');
         if name == asset_name {
-            return Ok(hash.to_ascii_lowercase());
+            let normalized = hash.to_ascii_lowercase();
+            if normalized.len() != 64 || !normalized.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(DownloadError::InvalidChecksumFormat(normalized));
+            }
+            return Ok(normalized);
         }
     }
     Err(DownloadError::ChecksumEntryNotFound(asset_name.to_string()))
@@ -94,6 +102,7 @@ impl SidecarManager {
     /// Official HTTPS URL for downloading the sidecar binary (after consent).
     pub fn download_url(&self) -> Result<String, DownloadError> {
         self.ensure_allowed()?;
+        self.ensure_valid_asset_name()?;
         Ok(format!("{OFFICIAL_RELEASES_BASE}/{}", self.asset_name))
     }
 
@@ -114,6 +123,22 @@ impl SidecarManager {
         Ok(())
     }
 
+    fn ensure_valid_asset_name(&self) -> Result<(), DownloadError> {
+        if self.asset_name.is_empty()
+            || self.asset_name == "."
+            || self.asset_name.contains("..")
+            || self.asset_name.contains('/')
+            || self.asset_name.contains('\\')
+            || self.asset_name.chars().any(char::is_control)
+        {
+            return Err(DownloadError::ProcessIo(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid sidecar asset name: {:?}", self.asset_name),
+            )));
+        }
+        Ok(())
+    }
+
     /// Verifies `binary_bytes` against `expected_sha256` and installs the binary
     /// atomically via a temporary file, backing up any existing binary to `.bak`.
     pub fn install_verified_binary(
@@ -122,18 +147,33 @@ impl SidecarManager {
         expected_sha256: &str,
     ) -> Result<PathBuf, DownloadError> {
         self.ensure_allowed()?;
+        self.ensure_valid_asset_name()?;
+        if binary_bytes.is_empty() {
+            return Err(DownloadError::ProcessIo(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to install empty sidecar binary",
+            )));
+        }
         verify_sha256(binary_bytes, expected_sha256)?;
 
+        reject_if_symlink(&self.install_dir)?;
         fs::create_dir_all(&self.install_dir)?;
         let target = self.binary_path();
         let backup = self.backup_path();
-        let tmp = self.install_dir.join(format!("{}.tmp", self.asset_name));
+        reject_if_symlink(&target)?;
+        reject_if_symlink(&backup)?;
 
-        fs::write(&tmp, binary_bytes)?;
-        set_executable_if_unix(&tmp)?;
+        let tmp = write_unique_temp_file(&self.install_dir, &self.asset_name, binary_bytes)?;
+        if let Err(err) = set_executable_if_unix(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(DownloadError::ProcessIo(err));
+        }
 
         if target.exists() {
-            let _ = fs::copy(&target, &backup);
+            if let Err(err) = copy_atomically_via_temp(&target, &backup, &self.install_dir, "bak") {
+                let _ = fs::remove_file(&tmp);
+                return Err(DownloadError::ProcessIo(err));
+            }
         }
 
         if let Err(err) = fs::rename(&tmp, &target) {
@@ -146,15 +186,68 @@ impl SidecarManager {
 
     /// Restores the previously installed `yt-dlp` binary from `.bak`.
     pub fn rollback(&self) -> Result<PathBuf, DownloadError> {
+        self.ensure_valid_asset_name()?;
         let backup = self.backup_path();
+        reject_if_symlink(&backup)?;
         if !backup.exists() {
             return Err(DownloadError::NoBackupAvailable);
         }
         let target = self.binary_path();
-        fs::copy(&backup, &target)?;
+        reject_if_symlink(&target)?;
+        copy_atomically_via_temp(&backup, &target, &self.install_dir, "rollback")?;
         set_executable_if_unix(&target)?;
         Ok(target)
     }
+}
+
+fn reject_if_symlink(path: &Path) -> Result<(), io::Error> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing symlink path: {}", path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn unique_temp_path(dir: &Path, prefix: &str) -> PathBuf {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{prefix}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn write_unique_temp_file(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, io::Error> {
+    let tmp = unique_temp_path(dir, prefix);
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(tmp)
+}
+
+fn copy_atomically_via_temp(
+    src: &Path,
+    dest: &Path,
+    dir: &Path,
+    tag: &str,
+) -> Result<(), io::Error> {
+    let tmp = unique_temp_path(dir, tag);
+    let mut src_file = fs::File::open(src)?;
+    let mut dst_file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(err) = io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
+        drop(dst_file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(dst_file);
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -262,6 +355,27 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *yt-dlp_linux
 
         mgr.rollback().unwrap();
         assert_eq!(fs::read(&installed).unwrap(), v1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_asset_traversal_empty_binary_and_malformed_checksum_manifest() {
+        let dir = temp_dir("hardening");
+        let traversal_mgr = SidecarManager::new(&dir, false, true).with_asset_name("../evil.exe");
+        assert!(traversal_mgr.download_url().is_err());
+        assert!(traversal_mgr
+            .install_verified_binary(b"payload", &sha256_hex(b"payload"))
+            .is_err());
+
+        let mgr = SidecarManager::new(&dir, false, true).with_asset_name("yt-dlp_test");
+        assert!(mgr.install_verified_binary(b"", &sha256_hex(b"")).is_err());
+
+        let bad_manifest = "not-64-hex  yt-dlp.exe\n";
+        assert!(matches!(
+            parse_sha256_sum_for_asset(bad_manifest, "yt-dlp.exe"),
+            Err(DownloadError::InvalidChecksumFormat(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

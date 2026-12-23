@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -48,9 +49,19 @@ pub fn scan_directory_with_batch_size(
     root_dir: &Path,
     batch_size: usize,
 ) -> Result<ScanSummary, LibraryError> {
-    if !root_dir.exists() {
+    let root_meta = fs::metadata(root_dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            LibraryError::InvalidPath(format!(
+                "library root does not exist: {}",
+                root_dir.display()
+            ))
+        } else {
+            LibraryError::Io(err)
+        }
+    })?;
+    if !root_meta.is_dir() {
         return Err(LibraryError::InvalidPath(format!(
-            "library root does not exist: {}",
+            "library root is not a directory: {}",
             root_dir.display()
         )));
     }
@@ -64,7 +75,7 @@ pub fn scan_directory_with_batch_size(
     let existing = db.load_indexed_file_stamps()?;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0);
 
     let mut discovered = 0usize;
@@ -128,19 +139,28 @@ fn parse_track_if_changed(
     now_ms: i64,
 ) -> Option<Track> {
     let rel = abs_path.strip_prefix(root_dir).ok()?;
-    let rel_posix = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
+    let mut rel_parts = Vec::new();
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            let s = part.to_str()?;
+            rel_parts.push(s);
+        }
+    }
+    if rel_parts.is_empty() {
+        return None;
+    }
+    let rel_posix = rel_parts.join("/");
 
-    let meta = abs_path.metadata().ok()?;
+    let meta = fs::symlink_metadata(abs_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let file_size_bytes = meta.len();
     let modified_at_ms = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0);
 
     if let Some(prev) = existing.get(&rel_posix) {
@@ -387,5 +407,24 @@ mod tests {
             db.list_playlists().unwrap()[0].track_ids,
             vec![initial_track.id]
         );
+    }
+
+    #[test]
+    fn rejects_missing_or_non_directory_root() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory().unwrap();
+
+        let missing = dir.path().join("does_not_exist");
+        assert!(matches!(
+            scan_directory(&db, &missing),
+            Err(LibraryError::InvalidPath(_))
+        ));
+
+        let file_root = dir.path().join("not_a_dir.flac");
+        fs::write(&file_root, b"audio").unwrap();
+        assert!(matches!(
+            scan_directory(&db, &file_root),
+            Err(LibraryError::InvalidPath(_))
+        ));
     }
 }

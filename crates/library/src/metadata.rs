@@ -20,6 +20,10 @@ use crate::error::LibraryError;
 
 /// Fixed read buffer size (64 KiB) used when streaming files for SHA-256 hashing.
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum allowed `.info.json` sidecar file size (4 MiB).
+const MAX_SIDECAR_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum plausible track duration accepted from untrusted sidecar JSON (24 hours).
+const MAX_SIDECAR_DURATION_SECS: f64 = 86_400.0;
 
 /// Extracted metadata fields from an audio file on disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -54,7 +58,8 @@ pub fn read_audio_metadata(path: &Path) -> AudioMetadata {
         return AudioMetadata::default();
     };
 
-    let duration_ms = Some(tagged_file.properties().duration().as_millis() as u64);
+    let duration_ms =
+        Some(u64::try_from(tagged_file.properties().duration().as_millis()).unwrap_or(u64::MAX));
     let mut meta = AudioMetadata {
         duration_ms,
         ..AudioMetadata::default()
@@ -81,10 +86,22 @@ pub fn read_audio_metadata(path: &Path) -> AudioMetadata {
 /// are ignored.
 pub fn read_yt_dlp_sidecar_metadata(audio_path: &Path) -> Option<AudioMetadata> {
     let stem = audio_path.file_stem()?;
-    let info_path = audio_path
-        .parent()?
-        .join(format!("{}.info.json", stem.to_string_lossy()));
-    let raw = fs::read_to_string(info_path).ok()?;
+    let mut info_name = stem.to_os_string();
+    info_name.push(".info.json");
+    let info_path = audio_path.parent()?.join(info_name);
+    let meta = fs::symlink_metadata(&info_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SIDECAR_JSON_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    File::open(&info_path)
+        .ok()?
+        .take(MAX_SIDECAR_JSON_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_SIDECAR_JSON_BYTES {
+        return None;
+    }
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
 
     let title = value
@@ -114,7 +131,7 @@ pub fn read_yt_dlp_sidecar_metadata(audio_path: &Path) -> Option<AudioMetadata> 
         .get("duration")
         .and_then(|v| v.as_f64())
         .filter(|d| d.is_finite() && *d >= 0.0)
-        .map(|d| (d * 1000.0) as u64);
+        .map(|d| (d.min(MAX_SIDECAR_DURATION_SECS) * 1000.0) as u64);
 
     Some(AudioMetadata {
         title,
@@ -357,5 +374,23 @@ mod tests {
         assert_eq!(hash_a, expected_a);
         assert_eq!(hash_a.len(), 64);
         assert_ne!(hash_a, hash_b);
+    }
+
+    #[test]
+    fn sidecar_metadata_clamps_huge_durations_and_ignores_invalid_json() {
+        let dir = tempdir().unwrap();
+        let audio = dir.path().join("track.m4a");
+        fs::write(&audio, b"fake").unwrap();
+
+        fs::write(
+            dir.path().join("track.info.json"),
+            r#"{"title":"Test","duration":1e30}"#,
+        )
+        .unwrap();
+        let meta = read_yt_dlp_sidecar_metadata(&audio).unwrap();
+        assert_eq!(meta.duration_ms, Some(86_400_000));
+
+        fs::write(dir.path().join("track.info.json"), b"{not json").unwrap();
+        assert_eq!(read_yt_dlp_sidecar_metadata(&audio), None);
     }
 }
