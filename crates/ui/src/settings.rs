@@ -130,7 +130,18 @@ pub fn resolve_track_path(file_path: &str, roots: &[PathBuf]) -> Option<PathBuf>
     }
     let raw = PathBuf::from(trimmed);
     if raw.is_absolute() {
-        return raw.is_file().then_some(raw);
+        if raw.is_file() {
+            return Some(raw);
+        }
+        if let Some(file_name) = raw.file_name() {
+            for root in roots {
+                let candidate = root.join(file_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
     }
     for root in roots {
         let candidate = root.join(&raw);
@@ -206,6 +217,12 @@ mod tests {
         let absolute = song.to_string_lossy().into_owned();
         assert_eq!(
             resolve_track_path(&absolute, &[]).as_deref(),
+            Some(song.as_path())
+        );
+
+        let moved_abs = "C:/OldVersion/rustune-v0.1.1/downloads/song.m4a";
+        assert_eq!(
+            resolve_track_path(moved_abs, std::slice::from_ref(&roots[1].join("album"))).as_deref(),
             Some(song.as_path())
         );
     }

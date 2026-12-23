@@ -229,9 +229,33 @@ impl RustuneApp {
         };
 
         let mut app_settings = settings::load(&paths.settings_path);
-        if app_settings.download_dir == DEFAULT_DOWNLOAD_DIR {
-            app_settings.download_dir = paths.downloads_dir.to_string_lossy().into_owned();
+        let downloads_str = paths.downloads_dir.to_string_lossy().into_owned();
+        let mut settings_updated = false;
+        if app_settings.download_dir == DEFAULT_DOWNLOAD_DIR
+            || (!Path::new(&app_settings.download_dir).is_dir()
+                && app_settings
+                    .download_dir
+                    .to_ascii_lowercase()
+                    .contains("rustune-"))
+        {
+            app_settings.download_dir = downloads_str.clone();
+            settings_updated = true;
         }
+        app_settings.library_roots.retain(|root| {
+            Path::new(root).is_dir() || !root.to_ascii_lowercase().contains("rustune-")
+        });
+        if !app_settings
+            .library_roots
+            .iter()
+            .any(|r| r == &downloads_str)
+        {
+            app_settings.library_roots.push(downloads_str);
+            settings_updated = true;
+        }
+        if settings_updated {
+            let _ = settings::save(&paths.settings_path, &app_settings);
+        }
+
         let mut known_roots = settings::collect_roots(&app_settings);
         if !known_roots.contains(&paths.downloads_dir) {
             known_roots.push(paths.downloads_dir.clone());
@@ -541,7 +565,10 @@ impl RustuneApp {
     }
 
     fn resolve_track_path(&self, file_path: &str) -> Option<PathBuf> {
-        let roots = settings::collect_roots(&self.settings_snapshot());
+        let mut roots = settings::collect_roots(&self.settings_snapshot());
+        if !roots.contains(&self.paths.downloads_dir) {
+            roots.push(self.paths.downloads_dir.clone());
+        }
         settings::resolve_track_path(file_path, &roots)
     }
 
