@@ -26,9 +26,10 @@ anyhow = "1"
 # Time & identifiers
 uuid = { version = "1", features = ["v4", "serde"] }
 
-# Async runtime & CLI
+# Async runtime, CLI & GUI
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync"] }
 clap = { version = "4", features = ["derive"] }
+iced = "0.14"
 
 # Storage & indexing
 rusqlite = { version = "0.41", features = ["bundled"] }

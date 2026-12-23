@@ -9,9 +9,19 @@ description = "Musictify glassmorphism theme engine, WCAG AA contrast helpers, a
 name = "musictify"
 path = "src/main.rs"
 
+[[bin]]
+name = "musictify-gui"
+path = "src/gui_main.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+gui = ["dep:iced"]
+
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+iced = { workspace = true, optional = true }
 musictify-audio = { workspace = true }
 musictify-core = { workspace = true }
 musictify-downloader = { workspace = true }
