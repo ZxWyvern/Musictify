@@ -21,7 +21,9 @@ use iced::{
     event, mouse, window, Alignment, Color, Element, Length, Padding, Subscription, Task, Theme,
 };
 use rustune_audio::{PlaybackCommand, PlaybackState, PlaybackThread};
-use rustune_core::{PlayEvent, Playlist, PlaylistSource, RepeatMode, Track};
+use rustune_core::{
+    DownloadItem, DownloadStatus, PlayEvent, Playlist, PlaylistSource, RepeatMode, Track,
+};
 use rustune_downloader::{sanitize_filename, validate_youtube_url};
 use rustune_library::{scan_directory, LibraryDb};
 use rustune_stats::{compute_summary, is_valid_scrobble};
@@ -124,6 +126,11 @@ pub enum Message {
     StartImport,
     ImportProgressTick,
     ImportFinished(Result<ImportReport, String>),
+    ToggleDownloadQueuePause,
+    RetryDownloadItem(String),
+    ClearCompletedDownloads,
+    ManualImportPathChanged(String),
+    RunManualFileImport,
     PlaylistNameChanged(String),
     CreatePlaylist,
     OpenPlaylist(String),
@@ -181,6 +188,10 @@ pub struct RustuneApp {
     import_log: Vec<String>,
     import_progress: Option<ImportProgressHandle>,
     import_items: Vec<ImportItemProgress>,
+    download_queue: Vec<DownloadItem>,
+    active_download_id: Option<String>,
+    downloads_paused: bool,
+    manual_import_path: String,
     library_roots: Vec<String>,
     last_playback_error: Option<String>,
     last_completed_count: u64,
@@ -292,6 +303,7 @@ impl RustuneApp {
             .filter(|t| !t.id.starts_with("demo-"))
             .collect();
         let playlists = db.list_playlists().unwrap_or_default();
+        let download_queue = db.list_download_queue().unwrap_or_default();
         let current_index = if tracks.is_empty() { None } else { Some(0) };
 
         let player = PlaybackThread::spawn().expect("audio worker thread should spawn");
@@ -374,6 +386,10 @@ impl RustuneApp {
             import_log: Vec::new(),
             import_progress: None,
             import_items: Vec::new(),
+            download_queue,
+            active_download_id: None,
+            downloads_paused: false,
+            manual_import_path: String::new(),
             library_roots: app_settings.library_roots,
             last_playback_error: None,
             last_completed_count: 0,
@@ -1331,7 +1347,95 @@ impl RustuneApp {
                     }
                 }
             }
+            Message::ToggleDownloadQueuePause => {
+                self.downloads_paused = !self.downloads_paused;
+                self.status_message = if self.downloads_paused {
+                    "Download queue paused. New URLs will wait in persistent queue.".to_string()
+                } else {
+                    "Download queue resumed.".to_string()
+                };
+            }
+            Message::RetryDownloadItem(item_id) => {
+                if let Some(mut item) = self
+                    .download_queue
+                    .iter()
+                    .find(|i| i.id == item_id)
+                    .cloned()
+                {
+                    item.attempts = item.attempts.saturating_add(1);
+                    item.updated_at_ms = now_epoch_ms();
+                    item.status = DownloadStatus::Queued;
+                    let _ = self.db.enqueue_download(&item);
+                    self.download_queue = self.db.list_download_queue().unwrap_or_default();
+                    self.url_input = item.url;
+                    self.downloads_paused = false;
+                    return self.update(Message::StartImport);
+                }
+            }
+            Message::ClearCompletedDownloads => {
+                let _ = self.db.clear_completed_downloads();
+                self.download_queue = self.db.list_download_queue().unwrap_or_default();
+                self.status_message = "Cleared completed download history.".to_string();
+            }
+            Message::ManualImportPathChanged(val) => {
+                self.manual_import_path = val;
+            }
+            Message::RunManualFileImport => {
+                let raw = self.manual_import_path.trim().trim_matches('"').to_string();
+                if raw.is_empty() {
+                    self.url_validation_status = Some((
+                        false,
+                        "Enter a local audio file path (.mp3, .flac, .m4a, .opus, .ogg)."
+                            .to_string(),
+                    ));
+                    return Task::none();
+                }
+                let dest_dir = self.paths.downloads_dir.clone();
+                match importer::manual_import_audio_file(Path::new(&raw), &dest_dir) {
+                    Ok(copied_path) => {
+                        let _ = scan_directory(&self.db, &dest_dir);
+                        self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                        self.refresh_search();
+                        self.manual_import_path.clear();
+                        let msg = format!(
+                            "Imported local file into library: {}",
+                            copied_path.display()
+                        );
+                        self.status_message = msg.clone();
+                        self.url_validation_status = Some((true, msg));
+                    }
+                    Err(err) => {
+                        self.url_validation_status = Some((false, err.clone()));
+                        self.status_message = err;
+                    }
+                }
+            }
             Message::StartImport => {
+                if self.downloads_paused {
+                    let now_ms = now_epoch_ms();
+                    let raw_url = self.url_input.trim().to_string();
+                    if let Err(err) = validate_youtube_url(&raw_url) {
+                        self.url_validation_status = Some((false, format!("Rejected: {err}")));
+                        return Task::none();
+                    }
+                    let item = DownloadItem {
+                        id: format!("dl-{now_ms}"),
+                        url: raw_url,
+                        target_filename: self.import_playlist_name.trim().to_string(),
+                        status: DownloadStatus::Queued,
+                        attempts: 0,
+                        progress: 0.0,
+                        created_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                    };
+                    let _ = self.db.enqueue_download(&item);
+                    self.download_queue = self.db.list_download_queue().unwrap_or_default();
+                    self.url_validation_status = Some((
+                        true,
+                        "Queue is paused — added URL to persistent queue.".to_string(),
+                    ));
+                    return Task::none();
+                }
                 if self.is_importing || self.is_updating_yt_dlp {
                     return Task::none();
                 }
@@ -1355,14 +1459,6 @@ impl RustuneApp {
                     self.url_validation_status = Some((false, format!("Rejected: {err}")));
                     return Task::none();
                 }
-                let out_dir = if self.import_output_dir.trim().is_empty() {
-                    self.paths.downloads_dir.clone()
-                } else {
-                    settings::normalize_root(Path::new(self.import_output_dir.trim()))
-                };
-                self.import_output_dir = out_dir.to_string_lossy().into_owned();
-                self.remember_library_root(&out_dir);
-                self.persist_settings();
                 let pl_name = {
                     let trimmed = self.import_playlist_name.trim();
                     if trimmed.is_empty() {
@@ -1371,6 +1467,51 @@ impl RustuneApp {
                         Some(trimmed.to_string())
                     }
                 };
+                if !importer::is_playlist_url(&raw_url) {
+                    if let Ok(video_id) = rustune_downloader::extract_yt_video_id(&raw_url) {
+                        if let Ok(Some(existing)) = self.db.find_track_by_yt_video_id(&video_id) {
+                            if let Some(name) = &pl_name {
+                                let target_pl = self
+                                    .playlists
+                                    .iter()
+                                    .find(|p| p.name.eq_ignore_ascii_case(name))
+                                    .map(|p| p.id.clone())
+                                    .unwrap_or_else(|| {
+                                        let now_ms = now_epoch_ms();
+                                        let pl_id = format!("pl-yt-{now_ms}");
+                                        let pl = Playlist {
+                                            id: pl_id.clone(),
+                                            name: name.clone(),
+                                            description: Some("Imported from YouTube".to_string()),
+                                            source: PlaylistSource::Local,
+                                            track_ids: Vec::new(),
+                                            created_at_ms: now_ms,
+                                            updated_at_ms: now_ms,
+                                        };
+                                        let _ = self.db.create_playlist(&pl);
+                                        pl_id
+                                    });
+                                let _ = self.db.add_track_to_playlist(&target_pl, &existing.id);
+                                self.playlists = self.db.list_playlists().unwrap_or_default();
+                            }
+                            let msg = format!(
+                                "Already in library: {} (skipped re-download via yt_video_id).",
+                                existing.title
+                            );
+                            self.status_message = msg.clone();
+                            self.url_validation_status = Some((true, msg));
+                            return Task::none();
+                        }
+                    }
+                }
+                let out_dir = if self.import_output_dir.trim().is_empty() {
+                    self.paths.downloads_dir.clone()
+                } else {
+                    settings::normalize_root(Path::new(self.import_output_dir.trim()))
+                };
+                self.import_output_dir = out_dir.to_string_lossy().into_owned();
+                self.remember_library_root(&out_dir);
+                self.persist_settings();
                 let existing_bin = self
                     .yt_dlp_path
                     .clone()
@@ -1382,6 +1523,21 @@ impl RustuneApp {
                 self.import_progress = Some(progress.clone());
                 self.import_items.clear();
                 self.is_importing = true;
+                let now_ms = now_epoch_ms();
+                let dl_id = format!("dl-{now_ms}");
+                let dl_item = DownloadItem {
+                    id: dl_id.clone(),
+                    url: raw_url.clone(),
+                    target_filename: pl_name.clone().unwrap_or_else(|| "single".to_string()),
+                    status: DownloadStatus::Downloading,
+                    attempts: 1,
+                    progress: 0.0,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                };
+                let _ = self.db.enqueue_download(&dl_item);
+                self.download_queue = self.db.list_download_queue().unwrap_or_default();
+                self.active_download_id = Some(dl_id);
                 self.status_message = if existing_bin.is_some() {
                     "Downloading from YouTube in the background...".to_string()
                 } else {
@@ -1419,9 +1575,30 @@ impl RustuneApp {
             }
             Message::ImportFinished(result) => {
                 let finished_handle = self.import_progress.take();
+                let active_dl_id = self.active_download_id.take();
                 self.is_importing = false;
                 if let Some(handle) = &finished_handle {
                     self.import_items = handle.snapshot();
+                }
+                if let Some(dl_id) = active_dl_id {
+                    if let Some(mut item) =
+                        self.download_queue.iter().find(|i| i.id == dl_id).cloned()
+                    {
+                        item.updated_at_ms = now_epoch_ms();
+                        match &result {
+                            Ok(_) => {
+                                item.status = DownloadStatus::Completed;
+                                item.progress = 1.0;
+                            }
+                            Err(err) => {
+                                item.status = DownloadStatus::Failed {
+                                    reason: err.clone(),
+                                };
+                            }
+                        }
+                        let _ = self.db.enqueue_download(&item);
+                        self.download_queue = self.db.list_download_queue().unwrap_or_default();
+                    }
                 }
                 match result {
                     Ok(report) => {
@@ -1459,6 +1636,11 @@ impl RustuneApp {
                                             track.duration_ms = dur;
                                         }
                                         let _ = self.db.upsert_track(&track);
+                                        if let Some(stem) =
+                                            audio_path.file_stem().and_then(|s| s.to_str())
+                                        {
+                                            let _ = self.db.set_track_yt_video_id(&track.id, stem);
+                                        }
                                     }
                                 }
                                 self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
@@ -3683,6 +3865,115 @@ impl RustuneApp {
             content = content.push(text("Recent imports").size(14).color(p.text_primary));
             for entry in self.import_log.iter().take(6) {
                 content = content.push(text(entry).size(12).color(p.text_secondary));
+            }
+        }
+
+        // Manual local file import fallback (F-16).
+        content = content.push(rule::horizontal(1).style(move |_| style::hairline_rule(p)));
+        content = content.push(
+            text("Manual file import fallback")
+                .size(14)
+                .color(p.text_primary),
+        );
+        content = content.push(
+            row![
+                text_input(
+                    "Local audio file path (.mp3, .flac, .m4a, .opus, .ogg)...",
+                    &self.manual_import_path,
+                )
+                .on_input(Message::ManualImportPathChanged)
+                .padding([8, 12])
+                .size(12)
+                .style(move |_, status| style::text_field(p, status))
+                .width(Length::Fill),
+                button(text("Import Local File").size(12))
+                    .padding([8, 14])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::RunManualFileImport),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        // Persistent download queue (F-13).
+        content = content.push(rule::horizontal(1).style(move |_| style::hairline_rule(p)));
+        let pause_label = if self.downloads_paused {
+            "Resume Queue"
+        } else {
+            "Pause Queue"
+        };
+        content = content.push(
+            row![
+                text("Persistent download queue")
+                    .size(14)
+                    .color(p.text_primary),
+                Space::new().width(Length::Fill),
+                button(text(pause_label).size(11))
+                    .padding([6, 12])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::ToggleDownloadQueuePause),
+                button(text("Clear Completed").size(11).color(p.text_secondary))
+                    .padding([6, 12])
+                    .style(move |_, status| style::icon_button(p, false, status))
+                    .on_press(Message::ClearCompletedDownloads),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        if self.download_queue.is_empty() {
+            content = content.push(
+                text("No queued or recent download jobs.")
+                    .size(12)
+                    .color(p.text_tertiary),
+            );
+        } else {
+            for item in self.download_queue.iter().take(12) {
+                let (status_label, status_color) = match &item.status {
+                    DownloadStatus::Queued => ("Queued".to_string(), p.text_secondary),
+                    DownloadStatus::Downloading => ("Downloading".to_string(), p.accent),
+                    DownloadStatus::Completed => ("Completed".to_string(), style::STATUS_OK),
+                    DownloadStatus::Failed { reason } => (
+                        format!("Failed: {}", truncate_label(reason, 48)),
+                        style::STATUS_ERR,
+                    ),
+                    DownloadStatus::Cancelled => ("Cancelled".to_string(), p.text_secondary),
+                };
+                let mut row_item = row![column![
+                    text(truncate_label(&item.url, 72))
+                        .size(12)
+                        .color(p.text_primary),
+                    text(format!("{status_label} · attempts: {}", item.attempts))
+                        .size(11)
+                        .color(status_color),
+                ]
+                .spacing(2)
+                .width(Length::Fill),]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if matches!(
+                    item.status,
+                    DownloadStatus::Failed { .. }
+                        | DownloadStatus::Queued
+                        | DownloadStatus::Cancelled
+                ) {
+                    row_item = row_item.push(
+                        button(text("Retry").size(11))
+                            .padding([5, 12])
+                            .style(move |_, status| style::create_pill_button(p, status))
+                            .on_press(Message::RetryDownloadItem(item.id.clone())),
+                    );
+                }
+
+                content = content.push(
+                    container(row_item)
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(move |_| {
+                            style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.04))
+                        }),
+                );
             }
         }
 

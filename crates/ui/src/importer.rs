@@ -228,7 +228,7 @@ pub fn build_import_args(validated_url: &str, output_dir: &Path, playlist: bool)
         .to_string_lossy()
         .into_owned();
 
-    vec![
+    let mut args = vec![
         if playlist {
             "--yes-playlist".to_string()
         } else {
@@ -240,13 +240,55 @@ pub fn build_import_args(validated_url: &str, output_dir: &Path, playlist: bool)
         "--progress-template".to_string(),
         PROGRESS_TEMPLATE.to_string(),
         "--write-info-json".to_string(),
+        "--concurrent-fragments".to_string(),
+        "3".to_string(),
         "-f".to_string(),
         IMPORT_FORMAT_SELECTOR.to_string(),
         "--output".to_string(),
         output_template,
-        "--".to_string(),
-        validated_url.to_string(),
-    ]
+    ];
+    if playlist {
+        // HTTP 429 mitigation for playlists (F-19).
+        args.extend([
+            "--sleep-requests".to_string(),
+            "0.5".to_string(),
+            "--sleep-interval".to_string(),
+            "1".to_string(),
+            "--max-sleep-interval".to_string(),
+            "3".to_string(),
+        ]);
+    }
+    args.push("--".to_string());
+    args.push(validated_url.to_string());
+    args
+}
+
+/// Copies a manually provided local audio file into `dest_dir` as a fallback
+/// when a YouTube download fails or is blocked (`F-16`).
+pub fn manual_import_audio_file(source_path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !source_path.is_file() {
+        return Err(format!("File not found: {}", source_path.display()));
+    }
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mp3" | "flac" | "opus" | "m4a" | "ogg") {
+        return Err(format!(
+            "Unsupported audio format '.{ext}' (supported: mp3, flac, opus, m4a, ogg)."
+        ));
+    }
+    fs::create_dir_all(dest_dir).map_err(|err| format!("Could not create target folder: {err}"))?;
+    let file_name = source_path
+        .file_name()
+        .ok_or_else(|| "Invalid source filename.".to_string())?;
+    let dest_path = dest_dir.join(file_name);
+    if source_path != dest_path {
+        fs::copy(source_path, &dest_path)
+            .map_err(|err| format!("Could not copy {}: {err}", source_path.display()))?;
+    }
+    Ok(dest_path)
 }
 
 /// Runs `yt-dlp` synchronously on a background worker thread, streaming
@@ -358,6 +400,8 @@ pub fn run_import(
         return Err(format!("Import failed: {message}"));
     }
 
+    tag_downloaded_tracks(&output_dir);
+
     let tail = output_tail.unwrap_or_else(|| "Download complete.".to_string());
     Ok(ImportReport {
         output_dir,
@@ -367,6 +411,36 @@ pub fn run_import(
         succeeded: outcome.succeeded,
         failed: outcome.failed,
     })
+}
+
+fn tag_downloaded_tracks(output_dir: &Path) {
+    let Ok(entries) = fs::read_dir(output_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "m4a" | "mp3" | "flac" | "ogg" | "opus"
+        ) {
+            continue;
+        }
+        if let Some(sidecar_meta) = rustune_library::read_yt_dlp_sidecar_metadata(&path) {
+            let existing = rustune_library::read_audio_metadata(&path);
+            let needs_tag = existing.title.is_none() || existing.artist.is_none();
+            if needs_tag {
+                if let Err(err) = rustune_library::write_audio_metadata(&path, &sidecar_meta) {
+                    tracing::debug!(error = %err, path = %path.display(), "could not embed lofty tags");
+                }
+            }
+        }
+    }
 }
 
 fn read_stderr_loop<R: Read>(
