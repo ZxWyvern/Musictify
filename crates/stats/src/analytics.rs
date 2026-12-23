@@ -1,7 +1,7 @@
 //! Extended listening comparison analytics, format breakdowns, and user
 //! listening persona computation for Rustune's Stats & Recap views.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rustune_core::{PlayEvent, Track};
 
@@ -98,9 +98,8 @@ pub fn compute_listening_analytics(
     let mut total_events_recorded = 0u64;
     let mut total_valid_ms = 0u64;
 
-    let mut played_tracks = BTreeSet::new();
-    let mut played_artists = BTreeSet::new();
-    let mut artist_totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut played_tracks: HashSet<&str> = HashSet::new();
+    let mut artist_totals: HashMap<&str, (u64, u64)> = HashMap::new();
 
     let mut tod = [
         TimeOfDayBucket {
@@ -146,10 +145,9 @@ pub fn compute_listening_analytics(
         if valid {
             completed_or_valid_plays = completed_or_valid_plays.saturating_add(1);
             total_valid_ms = total_valid_ms.saturating_add(ev.listened_ms);
-            played_tracks.insert(ev.track_id.clone());
+            played_tracks.insert(ev.track_id.as_str());
             if !ev.artist.trim().is_empty() {
-                played_artists.insert(ev.artist.clone());
-                let entry = artist_totals.entry(ev.artist.clone()).or_insert((0, 0));
+                let entry = artist_totals.entry(ev.artist.as_str()).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(1);
                 entry.1 = entry.1.saturating_add(ev.listened_ms);
             }
@@ -214,11 +212,11 @@ pub fn compute_listening_analytics(
 
     let library_track_count = tracks.len();
     let unique_tracks_played = played_tracks.len();
-    let unique_artists_played = played_artists.len();
+    let unique_artists_played = artist_totals.len();
     let library_explored_pct = if library_track_count > 0 {
         let matched = tracks
             .iter()
-            .filter(|t| played_tracks.contains(&t.id))
+            .filter(|t| played_tracks.contains(t.id.as_str()))
             .count();
         (matched as f64 / library_track_count as f64 * 100.0).min(100.0) as f32
     } else {
@@ -233,7 +231,7 @@ pub fn compute_listening_analytics(
         .into_iter()
         .map(
             |(artist, (play_count, total_listened_ms))| ArtistPlayCount {
-                artist,
+                artist: artist.to_string(),
                 play_count,
                 total_listened_ms,
             },

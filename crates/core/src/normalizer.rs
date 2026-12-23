@@ -49,30 +49,31 @@ fn collapse_whitespace(input: &str) -> String {
 }
 
 fn split_on_delimiters(input: &str) -> Vec<&str> {
-    // First pass: replace case-insensitive word-bounded feat./ft./featuring with a
-    // sentinel-free slice split scan.
-    let bytes = input.as_bytes();
+    // First pass: split on ',' / '&' and case-insensitive word-bounded
+    // feat./ft./featuring tokens at valid UTF-8 char boundaries.
     let mut parts = Vec::new();
     let mut start = 0;
-    let mut i = 0;
+    let mut iter = input.char_indices();
 
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b',' || ch == b'&' {
+    while let Some((i, ch)) = iter.next() {
+        if ch == ',' || ch == '&' {
             parts.push(&input[start..i]);
-            i += 1;
-            start = i;
+            start = i + ch.len_utf8();
             continue;
         }
 
         if let Some(len) = match_feat_token(input, i) {
             parts.push(&input[start..i]);
-            i += len;
-            start = i;
+            start = i + len;
+            // Advance iterator past the matched ASCII token.
+            while let Some((next_i, _)) = iter.clone().next() {
+                if next_i >= start {
+                    break;
+                }
+                iter.next();
+            }
             continue;
         }
-
-        i += 1;
     }
 
     parts.push(&input[start..]);
@@ -81,11 +82,12 @@ fn split_on_delimiters(input: &str) -> Vec<&str> {
 
 fn match_feat_token(input: &str, pos: usize) -> Option<usize> {
     const TOKENS: &[&str] = &["feat.", "ft.", "featuring"];
-    let bytes = input.as_bytes();
 
-    // Must be preceded by start-of-string or a non-alphanumeric separator (whitespace or paren).
-    if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
-        return None;
+    // Must be preceded by start-of-string or a non-alphanumeric character (including Unicode letters).
+    if let Some(prev) = input[..pos].chars().next_back() {
+        if prev.is_alphanumeric() {
+            return None;
+        }
     }
 
     let rest = input.get(pos..)?;
@@ -94,9 +96,9 @@ fn match_feat_token(input: &str, pos: usize) -> Option<usize> {
             && rest.is_char_boundary(token.len())
             && rest[..token.len()].eq_ignore_ascii_case(token)
         {
-            let after = pos + token.len();
+            let after = &rest[token.len()..];
             // Require whitespace or end-of-string after token so words like "ftw" don't match.
-            if after == bytes.len() || bytes[after].is_ascii_whitespace() {
+            if after.chars().next().is_none_or(char::is_whitespace) {
                 return Some(token.len());
             }
         }
@@ -134,5 +136,10 @@ mod tests {
     fn does_not_split_inside_regular_words() {
         assert_eq!(split_artists("Leftfield"), vec!["Leftfield"]);
         assert_eq!(split_artists("Daft. Punk"), vec!["Daft. Punk"]);
+        assert_eq!(split_artists("Caféfeat. Mocha"), vec!["Caféfeat. Mocha"]);
+        assert_eq!(
+            split_artists("Björk feat. Ólafur Arnalds"),
+            vec!["Björk", "Ólafur Arnalds"]
+        );
     }
 }

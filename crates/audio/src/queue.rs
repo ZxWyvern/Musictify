@@ -288,4 +288,23 @@ mod tests {
         assert_eq!(q.next().map(|t| t.id.as_str()), Some("2"));
         assert_eq!(q.previous().map(|t| t.id.as_str()), Some("2"));
     }
+
+    #[test]
+    fn empty_queue_and_last_item_removal_edge_cases() {
+        let mut q = QueueManager::new();
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.current(), None);
+        assert_eq!(q.next(), None);
+        assert_eq!(q.previous(), None);
+        assert_eq!(q.remove(0), None);
+        assert!(!q.move_item(0, 0));
+
+        q.play_next(sample_track("only", "Only"));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.current_index(), Some(0));
+        assert_eq!(q.remove(0).map(|t| t.id), Some("only".to_string()));
+        assert!(q.is_empty());
+        assert_eq!(q.current_index(), None);
+    }
 }

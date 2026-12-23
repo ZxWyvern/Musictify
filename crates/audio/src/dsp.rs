@@ -13,7 +13,7 @@ pub const REPLAY_GAIN_MIN_DB: f32 = -48.0;
 pub const REPLAY_GAIN_MAX_DB: f32 = 24.0;
 
 /// Maximum linear ReplayGain scalar returned when no peak headroom limit applies.
-const REPLAY_GAIN_MAX_LINEAR: f32 = 16.0;
+pub(crate) const REPLAY_GAIN_MAX_LINEAR: f32 = 16.0;
 
 /// Converts a normalized UI slider value in `[0.0, 1.0]` to a perceptual
 /// linear amplitude gain using a smooth `-50 dB`-like quadratic/cubic blend.
@@ -82,7 +82,12 @@ impl GainSmoother {
     /// Creates a new smoother with the given ramp time constant (in ms) at `sample_rate`.
     pub fn new(initial_gain: f32, sample_rate: u32, ramp_ms: f32) -> Self {
         let sr = sample_rate.max(1) as f32;
-        let samples = (sr * (ramp_ms.max(0.5) / 1000.0)).max(1.0);
+        let clamped_ramp = if ramp_ms.is_finite() {
+            ramp_ms.clamp(0.5, 10_000.0)
+        } else {
+            8.0
+        };
+        let samples = (sr * (clamped_ramp / 1000.0)).max(1.0);
         let coeff = 1.0 - (-2.0 / samples).exp();
         let initial = if initial_gain.is_finite() {
             initial_gain.max(0.0)
@@ -107,7 +112,12 @@ impl GainSmoother {
         if diff.abs() < 1.0e-5 {
             self.current = target;
         } else {
-            self.current = flush_denormal(self.current + diff * self.coeff);
+            let next = self.current + diff * self.coeff;
+            self.current = if next.is_finite() {
+                flush_denormal(next)
+            } else {
+                target
+            };
         }
         self.current
     }
@@ -138,7 +148,7 @@ impl HermiteResampler {
     pub fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
         let in_rate = in_rate.max(1);
         let out_rate = out_rate.max(1);
-        let channels = channels.max(1);
+        let channels = channels.clamp(1, 1024);
         let ratio = f64::from(in_rate) / f64::from(out_rate);
         Self {
             in_rate,
@@ -155,7 +165,7 @@ impl HermiteResampler {
     pub fn reset(&mut self, in_rate: u32, out_rate: u32, channels: usize) {
         let in_rate = in_rate.max(1);
         let out_rate = out_rate.max(1);
-        let channels = channels.max(1);
+        let channels = channels.clamp(1, 1024);
         self.in_rate = in_rate;
         self.out_rate = out_rate;
         self.channels = channels;
@@ -181,7 +191,7 @@ impl HermiteResampler {
             return;
         }
         if self.is_passthrough() {
-            output.extend_from_slice(input);
+            output.extend(input.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
             return;
         }
 
@@ -191,7 +201,12 @@ impl HermiteResampler {
             return;
         }
 
-        let estimated = ((in_frames as f64 / self.ratio).ceil() as usize + 8) * ch;
+        let est_frames = (in_frames as f64 / self.ratio).ceil();
+        let estimated = if est_frames.is_finite() && est_frames >= 0.0 {
+            (est_frames as usize).saturating_add(8).saturating_mul(ch)
+        } else {
+            in_frames.saturating_mul(ch)
+        };
         output.reserve(estimated);
 
         // Pre-seed history with 4 frames so we have clean cubic neighbors.
@@ -199,7 +214,12 @@ impl HermiteResampler {
         while self.history_frames < 4 && cursor_frame < in_frames {
             let src = cursor_frame * ch;
             let dst = self.history_frames * ch;
-            self.history[dst..dst + ch].copy_from_slice(&input[src..src + ch]);
+            for (d, &s) in self.history[dst..dst + ch]
+                .iter_mut()
+                .zip(&input[src..src + ch])
+            {
+                *d = if s.is_finite() { s } else { 0.0 };
+            }
             self.history_frames += 1;
             cursor_frame += 1;
         }
@@ -215,7 +235,12 @@ impl HermiteResampler {
                     let y1 = self.history[ch + c];
                     let y2 = self.history[2 * ch + c];
                     let y3 = self.history[3 * ch + c];
-                    output.push(flush_denormal(hermite_interp(y0, y1, y2, y3, t)));
+                    let y = hermite_interp(y0, y1, y2, y3, t);
+                    output.push(if y.is_finite() {
+                        flush_denormal(y)
+                    } else {
+                        0.0
+                    });
                 }
                 self.phase += self.ratio;
             }
@@ -227,7 +252,12 @@ impl HermiteResampler {
                 self.history.copy_within(ch..4 * ch, 0);
                 let src = cursor_frame * ch;
                 let dst = 3 * ch;
-                self.history[dst..dst + ch].copy_from_slice(&input[src..src + ch]);
+                for (d, &s) in self.history[dst..dst + ch]
+                    .iter_mut()
+                    .zip(&input[src..src + ch])
+                {
+                    *d = if s.is_finite() { s } else { 0.0 };
+                }
                 cursor_frame += 1;
                 self.phase -= 1.0;
                 needed -= 1;
@@ -348,5 +378,24 @@ mod tests {
             s.next(2.0);
         }
         assert!((s.current() - 2.0).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn gain_smoother_and_resampler_sanitize_non_finite_edge_cases() {
+        let mut s = GainSmoother::new(f32::NAN, 0, f32::INFINITY);
+        assert_eq!(s.current(), 0.0);
+        let stepped = s.next(0.8);
+        assert!(stepped.is_finite() && stepped > 0.0);
+        assert!(s.next(f32::NAN).is_finite());
+
+        let mut r = HermiteResampler::new(0, 0, 0);
+        assert!(r.is_passthrough());
+        let mut out = Vec::new();
+        r.process(&[0.5, f32::NAN, f32::INFINITY], &mut out);
+        assert_eq!(out, vec![0.5, 0.0, 0.0]);
+
+        r.reset(44_100, 48_000, 1);
+        r.process(&[0.1, f32::NAN, 0.3, f32::NEG_INFINITY, 0.5, 0.6], &mut out);
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }

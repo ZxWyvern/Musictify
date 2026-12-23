@@ -190,6 +190,11 @@ pub struct PlaybackThread {
 }
 
 impl Default for PlaybackThread {
+    /// Spawns a default playback thread.
+    ///
+    /// # Panics
+    /// Panics if the OS fails to spawn the audio worker thread. Prefer [`Self::spawn`]
+    /// when spawn failures must be handled cleanly.
     fn default() -> Self {
         Self::spawn().expect("playback thread should spawn")
     }
@@ -444,10 +449,10 @@ fn convert_channels(
         return;
     }
     let frame_samples = &input[..frames * src];
-    output.reserve(frames * dst);
+    output.reserve(frames.saturating_mul(dst));
 
     if src == dst {
-        output.extend_from_slice(frame_samples);
+        output.extend(frame_samples.iter().map(|&s| sanitize_sample(s)));
         return;
     }
 
@@ -634,6 +639,8 @@ fn worker_loop(
                         pending_len = 0;
                         samples_pushed_since_seek = 0;
                         base_position_ms = 0;
+                        shared.duration_ms.store(0, Ordering::Relaxed);
+                        shared.source_sample_rate.store(0, Ordering::Relaxed);
                         shared.position_ms.store(0, Ordering::Relaxed);
                         shared.finished.store(false, Ordering::Relaxed);
                         shared.set_state(PlaybackState::Stopped);
@@ -697,6 +704,8 @@ fn worker_loop(
                             pending_len = 0;
                             samples_pushed_since_seek = 0;
                             base_position_ms = 0;
+                            shared.duration_ms.store(0, Ordering::Relaxed);
+                            shared.source_sample_rate.store(0, Ordering::Relaxed);
                             shared.position_ms.store(0, Ordering::Relaxed);
                             shared.finished.store(false, Ordering::Relaxed);
                             shared.set_state(PlaybackState::Stopped);
@@ -863,7 +872,8 @@ fn worker_loop(
             if producer.vacant_len() > 0 {
                 let written = producer.push_slice(&resampled_buf[pending_start..pending_len]);
                 pending_start += written;
-                samples_pushed_since_seek += written as u64;
+                samples_pushed_since_seek =
+                    samples_pushed_since_seek.saturating_add(written as u64);
             }
         } else if let Some(dec) = &mut decoder {
             match dec.read_samples(&mut decode_buf) {
@@ -897,7 +907,8 @@ fn worker_loop(
                         if producer.vacant_len() > 0 {
                             let written = producer.push_slice(&resampled_buf[..pending_len]);
                             pending_start += written;
-                            samples_pushed_since_seek += written as u64;
+                            samples_pushed_since_seek =
+                                samples_pushed_since_seek.saturating_add(written as u64);
                         }
                     }
                 }
@@ -1003,6 +1014,10 @@ mod tests {
         let six = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
         convert_channels(&six, 6, 6, &mut out);
         assert_eq!(out, six);
+
+        // Identity with non-finite samples sanitizes NaN/Inf to 0.0
+        convert_channels(&[0.25, f32::NAN, f32::INFINITY, -0.5], 2, 2, &mut out);
+        assert_eq!(out, vec![0.25, 0.0, 0.0, -0.5]);
 
         // Mono -> stereo and stereo -> mono
         convert_channels(&[0.5, -0.5], 1, 2, &mut out);

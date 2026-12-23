@@ -20,7 +20,7 @@ use cpal::{
 };
 use rustune_core::error::{CoreError, CoreResult};
 
-use crate::dsp::{flush_denormal, perceptual_gain, GainSmoother};
+use crate::dsp::{flush_denormal, perceptual_gain, GainSmoother, REPLAY_GAIN_MAX_LINEAR};
 use crate::ring::PcmRingConsumer;
 
 /// Smoothing time constant (ms) for click-free volume and pause/resume ramps.
@@ -169,7 +169,7 @@ impl CpalAudioOutput {
     /// smoothed inside the real-time audio callback.
     pub fn set_replay_gain(&self, linear_gain: f32) {
         let sanitized = if linear_gain.is_finite() && linear_gain >= 0.0 {
-            linear_gain.min(16.0)
+            linear_gain.min(REPLAY_GAIN_MAX_LINEAR)
         } else {
             1.0
         };

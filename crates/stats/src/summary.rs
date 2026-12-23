@@ -38,15 +38,19 @@ pub struct TrackPlayCount {
 /// Computes listening summary statistics relative to `now_ms`.
 ///
 /// Only valid scrobbles (per [`is_valid_scrobble`]) increment `play_count`;
-/// `listened_ms` accumulates all listening time within each window.
+/// `listened_ms` accumulates all listening time within each window. Events with
+/// negative timestamps or timestamps after `now_ms` are ignored.
 pub fn compute_summary(events: &[PlayEvent], now_ms: i64) -> ListeningSummary {
     let mut summary = ListeningSummary::default();
+    if now_ms < 0 {
+        return summary;
+    }
 
     for ev in events {
-        let age_ms = now_ms.saturating_sub(ev.started_at_ms);
-        if age_ms < 0 {
+        if ev.started_at_ms < 0 || ev.started_at_ms > now_ms {
             continue;
         }
+        let age_ms = now_ms - ev.started_at_ms;
         let valid_scrobble = u64::from(is_valid_scrobble(ev.listened_ms, ev.duration_ms));
 
         summary.all_time.listened_ms = summary.all_time.listened_ms.saturating_add(ev.listened_ms);
@@ -165,5 +169,26 @@ mod tests {
         assert_eq!(top[0].play_count, 2);
         assert_eq!(top[1].track_id, "c");
         assert_eq!(top[1].total_listened_ms, 150_000);
+    }
+
+    #[test]
+    fn summary_ignores_pre_epoch_and_future_timestamps() {
+        let now = 10 * DAY_MS;
+        let events = vec![
+            event("neg", "t1", -1, 60_000),
+            event("min", "t1", i64::MIN, 60_000),
+            event("future", "t1", now + 1, 60_000),
+            event("valid", "t2", now - 1_000, 45_000),
+        ];
+
+        let s = compute_summary(&events, now);
+        assert_eq!(s.all_time.play_count, 1);
+        assert_eq!(s.all_time.listened_ms, 45_000);
+
+        // Negative `now_ms` and far-future `i64::MAX` do not panic or wrap.
+        assert_eq!(compute_summary(&events, -1), ListeningSummary::default());
+        let far = compute_summary(&events, i64::MAX);
+        assert_eq!(far.all_time.play_count, 2);
+        assert_eq!(far.today.play_count, 0);
     }
 }

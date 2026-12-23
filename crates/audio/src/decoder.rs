@@ -15,6 +15,9 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
 
+/// Maximum channel count accepted by the decoder to guard against corrupt headers.
+const MAX_DECODER_CHANNELS: usize = 1024;
+
 /// Stream metadata reported when opening a track with [`SymphoniaDecoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedTrackInfo {
@@ -74,15 +77,30 @@ impl SymphoniaDecoder {
         let sample_rate = codec_params
             .sample_rate
             .ok_or_else(|| CoreError::AudioError("unknown sample rate".to_string()))?;
+        if sample_rate == 0 {
+            return Err(CoreError::AudioError(
+                "invalid zero sample rate in audio stream".to_string(),
+            ));
+        }
         let channels = codec_params
             .channels
             .as_ref()
             .map(|c| c.count())
             .unwrap_or(2);
+        if channels == 0 || channels > MAX_DECODER_CHANNELS {
+            return Err(CoreError::AudioError(format!(
+                "unsupported channel count: {channels}"
+            )));
+        }
         let duration_ms = match (track.duration, track.time_base, track.num_frames) {
-            (Some(dur), Some(tb), _) => tb
-                .calc_duration(dur)
-                .map(|time| (time.as_secs_f64() * 1000.0) as u64),
+            (Some(dur), Some(tb), _) => tb.calc_duration(dur).and_then(|time| {
+                let ms = time.as_secs_f64() * 1000.0;
+                if ms.is_finite() && ms >= 0.0 {
+                    Some(ms as u64)
+                } else {
+                    None
+                }
+            }),
             (_, _, Some(frames)) => Some(frames.saturating_mul(1000) / u64::from(sample_rate)),
             _ => None,
         };
@@ -112,7 +130,8 @@ impl SymphoniaDecoder {
 
     /// Seeks to `position_ms` in the stream (flushing buffered samples).
     pub fn seek_ms(&mut self, position_ms: u64) -> CoreResult<()> {
-        let secs = (position_ms / 1000) as i64;
+        let secs = i64::try_from(position_ms / 1000)
+            .map_err(|_| CoreError::AudioError(format!("seek time overflow: {position_ms}ms")))?;
         let nanos = ((position_ms % 1000) * 1_000_000) as u32;
         let time = Time::try_new(secs, nanos)
             .ok_or_else(|| CoreError::AudioError(format!("invalid seek time: {position_ms}ms")))?;
@@ -187,9 +206,26 @@ impl SymphoniaDecoder {
                 }
             };
 
-            let total_samples = decoded.frames() * decoded.spec().channels().count();
+            let decoded_channels = decoded.spec().channels().count();
+            let total_samples =
+                decoded
+                    .frames()
+                    .checked_mul(decoded_channels)
+                    .ok_or_else(|| {
+                        CoreError::AudioError(
+                            "decoded audio packet sample count overflow".to_string(),
+                        )
+                    })?;
+            if total_samples == 0 {
+                continue;
+            }
             self.sample_buf.resize(total_samples, 0.0);
             decoded.copy_to_slice_interleaved(&mut self.sample_buf);
+            for sample in &mut self.sample_buf {
+                if !sample.is_finite() {
+                    *sample = 0.0;
+                }
+            }
             self.sample_cursor = 0;
             return Ok(true);
         }
@@ -236,6 +272,95 @@ mod tests {
     fn open_missing_file_returns_audio_error() {
         let err = SymphoniaDecoder::open(&PathBuf::from("/nonexistent/rustune_missing.flac"));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn open_zero_byte_and_corrupt_files_return_audio_error() {
+        let dir = std::env::temp_dir();
+        let empty_path = dir.join("rustune_test_empty.wav");
+        let corrupt_path = dir.join("rustune_test_corrupt.flac");
+        let zero_rate_wav = dir.join("rustune_test_zero_rate.wav");
+
+        File::create(&empty_path).expect("create empty file");
+        std::fs::write(&corrupt_path, b"NOT_A_FLAC_FILE_AT_ALL_0000").expect("write corrupt flac");
+
+        // Valid RIFF/WAVE header with 0 Hz sample rate and 0 data bytes.
+        {
+            let mut f = File::create(&zero_rate_wav).expect("create zero rate wav");
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&36u32.to_le_bytes()).unwrap();
+            f.write_all(b"WAVE").unwrap();
+            f.write_all(b"fmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap(); // 0 Hz sample rate
+            f.write_all(&0u32.to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap();
+        }
+
+        assert!(SymphoniaDecoder::open(&empty_path).is_err());
+        assert!(SymphoniaDecoder::open(&corrupt_path).is_err());
+        assert!(SymphoniaDecoder::open(&zero_rate_wav).is_err());
+
+        let _ = std::fs::remove_file(&empty_path);
+        let _ = std::fs::remove_file(&corrupt_path);
+        let _ = std::fs::remove_file(&zero_rate_wav);
+    }
+
+    #[test]
+    fn decodes_zero_duration_wav_cleanly_without_panicking() {
+        let tmp_path = std::env::temp_dir().join("rustune_test_zero_dur.wav");
+        write_test_wav(&tmp_path, 44_100, 0);
+
+        let mut decoder = SymphoniaDecoder::open(&tmp_path).expect("0-frame wav should open");
+        assert_eq!(decoder.info().duration_ms, Some(0));
+        let mut buf = vec![0.0f32; 128];
+        assert_eq!(decoder.read_samples(&mut buf).expect("eof read"), 0);
+        assert!(decoder.seek_ms(u64::MAX).is_err());
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn sanitizes_non_finite_float_wav_samples() {
+        let tmp_path = std::env::temp_dir().join("rustune_test_nan_f32.wav");
+        {
+            let mut f = File::create(&tmp_path).expect("create float wav");
+            let samples = [0.25_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+            let data_size = (samples.len() * 4) as u32;
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_size).to_le_bytes()).unwrap();
+            f.write_all(b"WAVE").unwrap();
+            f.write_all(b"fmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&3u16.to_le_bytes()).unwrap(); // IEEE float
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&44_100u32.to_le_bytes()).unwrap();
+            f.write_all(&(44_100u32 * 4).to_le_bytes()).unwrap();
+            f.write_all(&4u16.to_le_bytes()).unwrap();
+            f.write_all(&32u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_size.to_le_bytes()).unwrap();
+            for s in samples {
+                f.write_all(&s.to_le_bytes()).unwrap();
+            }
+        }
+
+        let mut decoder = SymphoniaDecoder::open(&tmp_path).expect("float wav should open");
+        let mut buf = vec![0.0_f32; 8];
+        let n = decoder.read_samples(&mut buf).expect("read float samples");
+        assert_eq!(n, 4);
+        assert!(buf[..n].iter().all(|s| s.is_finite()));
+        assert!((buf[0] - 0.25).abs() < 1.0e-6);
+        assert_eq!(buf[1], 0.0);
+        assert_eq!(buf[2], 0.0);
+        assert_eq!(buf[3], 0.0);
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
     #[test]

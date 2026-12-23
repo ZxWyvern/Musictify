@@ -73,69 +73,75 @@ pub fn smart_shuffle(
     let mut skip_counts: HashMap<&str, u32> = HashMap::new();
 
     for ev in events {
-        let age = now_ms.saturating_sub(ev.started_at_ms);
-        if age >= 0 && (age as u64) <= config.recency_window_ms {
-            *recent_plays.entry(ev.track_id.as_str()).or_insert(0) += 1;
+        if now_ms >= 0 && ev.started_at_ms >= 0 && ev.started_at_ms <= now_ms {
+            let age = now_ms - ev.started_at_ms;
+            if (age as u64) <= config.recency_window_ms {
+                let entry = recent_plays.entry(ev.track_id.as_str()).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
         }
         if ev.skipped || (!ev.completed && ev.listened_ms < config.skip_threshold_ms) {
-            *skip_counts.entry(ev.track_id.as_str()).or_insert(0) += 1;
+            let entry = skip_counts.entry(ev.track_id.as_str()).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
     }
 
     let mut rng = XorShift64::new(seed);
-    let mut remaining: Vec<(Track, f64)> = tracks
+    let mut artist_ids: HashMap<String, usize> = HashMap::new();
+    let mut remaining: Vec<(Track, f64, usize)> = tracks
         .iter()
         .map(|track| {
             let recency = *recent_plays.get(track.id.as_str()).unwrap_or(&0) as f64;
             let skips = *skip_counts.get(track.id.as_str()).unwrap_or(&0) as f64;
             // Lower weight for recently played or repeatedly skipped tracks.
             let weight = 1.0 / (1.0 + 1.5 * recency + 0.75 * skips);
-            (track.clone(), weight)
+            let key = primary_artist_key(track);
+            let next_id = artist_ids.len();
+            let artist_id = *artist_ids.entry(key).or_insert(next_id);
+            (track.clone(), weight, artist_id)
         })
         .collect();
 
+    let sep_capacity = config.min_artist_separation.min(remaining.len());
     let mut result = Vec::with_capacity(remaining.len());
-    let mut recent_artists: VecDeque<String> =
-        VecDeque::with_capacity(config.min_artist_separation);
+    let mut recent_artists: VecDeque<usize> = VecDeque::with_capacity(sep_capacity);
+    let mut candidates: Vec<usize> = Vec::with_capacity(remaining.len());
 
     while !remaining.is_empty() {
-        let allowed_indices: Vec<usize> = remaining
-            .iter()
-            .enumerate()
-            .filter(|(_, (track, _))| {
-                if config.min_artist_separation == 0 {
-                    return true;
-                }
-                let key = primary_artist_key(track);
-                !recent_artists.iter().any(|a| a == &key)
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-
-        let candidates: Vec<usize> = if allowed_indices.is_empty() {
-            (0..remaining.len()).collect()
-        } else {
-            allowed_indices
-        };
-
-        let total_weight: f64 = candidates.iter().map(|&idx| remaining[idx].1).sum();
-        let mut target = rng.next_f64() * total_weight;
-        let mut chosen_idx = candidates[0];
-        for &idx in &candidates {
-            let w = remaining[idx].1;
-            if target <= w {
-                chosen_idx = idx;
-                break;
+        candidates.clear();
+        for (idx, (_, _, artist_id)) in remaining.iter().enumerate() {
+            if config.min_artist_separation == 0 || !recent_artists.contains(artist_id) {
+                candidates.push(idx);
             }
-            target -= w;
+        }
+        if candidates.is_empty() {
+            candidates.extend(0..remaining.len());
         }
 
-        let (chosen_track, _) = remaining.swap_remove(chosen_idx);
-        if config.min_artist_separation > 0 {
-            if recent_artists.len() == config.min_artist_separation {
+        let total_weight: f64 = candidates.iter().map(|&idx| remaining[idx].1).sum();
+        let chosen_idx = if total_weight > 0.0 && total_weight.is_finite() {
+            let mut target = rng.next_f64() * total_weight;
+            let mut selected = *candidates.last().unwrap_or(&0);
+            for &idx in &candidates {
+                let w = remaining[idx].1;
+                if target <= w {
+                    selected = idx;
+                    break;
+                }
+                target -= w;
+            }
+            selected
+        } else {
+            let pick = (rng.next_u64() as usize) % candidates.len();
+            candidates[pick]
+        };
+
+        let (chosen_track, _, chosen_artist) = remaining.swap_remove(chosen_idx);
+        if sep_capacity > 0 {
+            if recent_artists.len() == sep_capacity {
                 recent_artists.pop_front();
             }
-            recent_artists.push_back(primary_artist_key(&chosen_track));
+            recent_artists.push_back(chosen_artist);
         }
         result.push(chosen_track);
     }
@@ -144,12 +150,13 @@ pub fn smart_shuffle(
 }
 
 fn primary_artist_key(track: &Track) -> String {
-    track
+    let primary = track
         .artists
         .first()
-        .unwrap_or(&track.artist)
-        .trim()
-        .to_ascii_lowercase()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(track.artist.as_str());
+    primary.trim().to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -257,5 +264,35 @@ mod tests {
             fresh_first > 60,
             "expected fresh track to win most draws, got {fresh_first}/100"
         );
+    }
+
+    #[test]
+    fn handles_weight_ties_extreme_separation_and_empty_inputs() {
+        assert!(smart_shuffle(&[], &[], 0, 1, SmartShuffleConfig::default()).is_empty());
+
+        // Extreme min_artist_separation must not panic or OOM, and tied weights still permute deterministically.
+        let tied = vec![
+            make_track("1", "Same"),
+            make_track("2", "Same"),
+            make_track("3", "Same"),
+            make_track("4", "Same"),
+        ];
+        let cfg = SmartShuffleConfig {
+            min_artist_separation: usize::MAX,
+            recency_window_ms: u64::MAX,
+            skip_threshold_ms: 0,
+        };
+        let a = smart_shuffle(&tied, &[], i64::MIN, 0, cfg);
+        let b = smart_shuffle(&tied, &[], i64::MIN, 0, cfg);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), tied.len());
+
+        // Zero separation still preserves all tracks.
+        let zero_sep = SmartShuffleConfig {
+            min_artist_separation: 0,
+            ..Default::default()
+        };
+        let out = smart_shuffle(&tied, &[], 1_000, 99, zero_sep);
+        assert_eq!(out.len(), tied.len());
     }
 }
