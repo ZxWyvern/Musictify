@@ -2,14 +2,18 @@
 //!
 //! This crate never depends on `rustune-ui`.
 
+pub mod backup;
 pub mod db;
 pub mod error;
+pub mod m3u8;
 pub mod metadata;
 pub mod repo;
 pub mod scanner;
 
+pub use backup::{export_musicbak, import_musicbak, BackupManifest, MUSICBAK_FORMAT_VERSION};
 pub use db::{LibraryDb, Migration, MIGRATIONS};
 pub use error::LibraryError;
+pub use m3u8::{export_m3u8, match_m3u8_to_library, parse_m3u8, M3u8Entry, M3u8ImportReport};
 pub use metadata::{read_audio_metadata, AudioMetadata};
 pub use scanner::{scan_directory, ScanSummary, SUPPORTED_EXTENSIONS};
 
