@@ -25,7 +25,7 @@ impl LibraryDb {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, title, artist, album, file_path, duration_ms,
-                    file_size_bytes, modified_at_ms, format, content_hash, added_at_ms
+                    file_size_bytes, modified_at_ms, format, content_hash, added_at_ms, genre
              FROM tracks
              ORDER BY LOWER(title) ASC, id ASC
              LIMIT ?1 OFFSET ?2",
@@ -51,7 +51,7 @@ impl LibraryDb {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT t.id, t.title, t.artist, t.album, t.file_path, t.duration_ms,
-                    t.file_size_bytes, t.modified_at_ms, t.format, t.content_hash, t.added_at_ms
+                    t.file_size_bytes, t.modified_at_ms, t.format, t.content_hash, t.added_at_ms, t.genre
              FROM tracks_fts f
              INNER JOIN tracks t ON t.id = f.track_id
              WHERE tracks_fts MATCH ?1
@@ -348,8 +348,8 @@ fn upsert_track_tx(tx: &Connection, track: &Track) -> Result<(), rusqlite::Error
     tx.execute(
         "INSERT INTO tracks
             (id, title, artist, album, file_path, duration_ms,
-             file_size_bytes, modified_at_ms, format, content_hash, added_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             file_size_bytes, modified_at_ms, format, content_hash, added_at_ms, genre)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(file_path) DO UPDATE SET
              title = excluded.title,
              artist = excluded.artist,
@@ -358,7 +358,8 @@ fn upsert_track_tx(tx: &Connection, track: &Track) -> Result<(), rusqlite::Error
              file_size_bytes = excluded.file_size_bytes,
              modified_at_ms = excluded.modified_at_ms,
              format = excluded.format,
-             content_hash = excluded.content_hash",
+             content_hash = excluded.content_hash,
+             genre = excluded.genre",
         params![
             track.id,
             track.title,
@@ -370,7 +371,8 @@ fn upsert_track_tx(tx: &Connection, track: &Track) -> Result<(), rusqlite::Error
             track.modified_at_ms,
             track.format,
             track.content_hash,
-            track.added_at_ms
+            track.added_at_ms,
+            track.genre
         ],
     )?;
 
@@ -411,6 +413,7 @@ fn row_to_track(row: &rusqlite::Row<'_>) -> Result<Track, rusqlite::Error> {
         artist: row.get(2)?,
         artists: Vec::new(),
         album: row.get(3)?,
+        genre: row.get(11)?,
         file_path: row.get(4)?,
         duration_ms: duration_ms.max(0) as u64,
         file_size_bytes: file_size_bytes.max(0) as u64,

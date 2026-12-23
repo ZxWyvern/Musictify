@@ -33,6 +33,7 @@ iced = "0.14"
 
 # Storage & indexing
 rusqlite = { version = "0.41", features = ["bundled"] }
+lofty = "0.26"
 rayon = "1"
 walkdir = "2"
 

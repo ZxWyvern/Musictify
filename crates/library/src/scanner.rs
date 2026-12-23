@@ -88,7 +88,14 @@ pub fn scan_directory(db: &LibraryDb, root_dir: &Path) -> Result<ScanSummary, Li
                 .and_then(|s| s.to_str())
                 .unwrap_or("Unknown Title");
 
-            let (artist, title) = parse_artist_title_from_stem(stem);
+            let tags = crate::metadata::read_audio_metadata(abs_path);
+            let (fallback_artist, fallback_title) = parse_artist_title_from_stem(stem);
+            let artist = tags
+                .artist
+                .map(|a| normalize_artist_name(&a))
+                .filter(|a| !a.is_empty())
+                .unwrap_or(fallback_artist);
+            let title = tags.title.unwrap_or(fallback_title);
             let artists = split_artists(&artist);
 
             Some(Track {
@@ -96,9 +103,10 @@ pub fn scan_directory(db: &LibraryDb, root_dir: &Path) -> Result<ScanSummary, Li
                 title,
                 artist,
                 artists,
-                album: None,
+                album: tags.album,
+                genre: tags.genre,
                 file_path: rel_posix,
-                duration_ms: 0,
+                duration_ms: tags.duration_ms.unwrap_or(0),
                 file_size_bytes,
                 modified_at_ms,
                 format,

@@ -206,6 +206,7 @@ mod tests {
             artist: "Test Artist".to_string(),
             artists: vec!["Test Artist".to_string()],
             album: None,
+            genre: None,
             file_path: format!("{id}.opus"),
             duration_ms: 180_000,
             file_size_bytes: 0,

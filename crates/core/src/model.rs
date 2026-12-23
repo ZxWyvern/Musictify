@@ -9,6 +9,8 @@ pub struct Track {
     #[serde(default)]
     pub artists: Vec<String>,
     pub album: Option<String>,
+    #[serde(default)]
+    pub genre: Option<String>,
     /// Path relative to the library root directory for portability.
     pub file_path: String,
     pub duration_ms: u64,
@@ -199,6 +201,7 @@ mod tests {
             artist: "M83".to_string(),
             artists: vec!["M83".to_string()],
             album: Some("Hurry Up, We're Dreaming".to_string()),
+            genre: None,
             file_path: "M83/Midnight City.flac".to_string(),
             duration_ms: 243_000,
             file_size_bytes: 32_000_000,
