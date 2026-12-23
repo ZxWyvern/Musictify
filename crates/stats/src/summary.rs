@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use musictify_core::PlayEvent;
+use rustune_core::PlayEvent;
 
 use crate::scrobble::is_valid_scrobble;
 

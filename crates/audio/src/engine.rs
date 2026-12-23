@@ -1,4 +1,4 @@
-//! Headless-safe audio engine implementing `musictify_core::traits::AudioPlayer`.
+//! Headless-safe audio engine implementing `rustune_core::traits::AudioPlayer`.
 //!
 //! Designed so unit tests and CI run without ALSA or physical soundcard
 //! hardware while enforcing the exact command/state contract used by the
@@ -6,8 +6,8 @@
 
 use std::path::Path;
 
-use musictify_core::error::{CoreError, CoreResult};
-use musictify_core::traits::AudioPlayer;
+use rustune_core::error::{CoreError, CoreResult};
+use rustune_core::traits::AudioPlayer;
 use serde::{Deserialize, Serialize};
 
 use crate::queue::QueueManager;
@@ -32,7 +32,7 @@ pub enum PlaybackState {
     Paused,
 }
 
-/// Audio container/codec formats supported by Musictify.
+/// Audio container/codec formats supported by Rustune.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioFormat {

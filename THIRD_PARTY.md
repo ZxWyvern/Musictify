@@ -1,6 +1,6 @@
 # Third-Party Dependencies & Licenses
 
-Musictify is licensed under the **[MIT License](LICENSE)** (Copyright © 2026 ZxWyvern / Schreina / Pandu).
+Rustune is licensed under the **[MIT License](LICENSE)** (Copyright © 2026 ZxWyvern / Schreina / Pandu).
 
 All Rust dependencies are audited in CI via `cargo-deny` (`deny.toml`) and `cargo-audit` for license compatibility and known vulnerabilities.
 
@@ -16,7 +16,7 @@ All Rust dependencies are audited in CI via `cargo-deny` (`deny.toml`) and `carg
 | `rusqlite` | MIT | Embedded SQLite with WAL and FTS5 |
 | `keyring` | MIT / Apache-2.0 | OS Keyring integration (Windows Credential Manager / Linux Secret Service) |
 | `rayon` | MIT / Apache-2.0 | Parallel local folder scanning |
-| `clap` | MIT / Apache-2.0 | CLI argument parsing (`musictify` MVP binary) |
+| `clap` | MIT / Apache-2.0 | CLI argument parsing (`rustune` MVP binary) |
 | `serde` / `serde_json` | MIT / Apache-2.0 | Serialization for config & open exchange formats |
 | `thiserror` / `anyhow` | MIT / Apache-2.0 | Error handling |
 | `url` | MIT / Apache-2.0 | Strict URL parsing and validation |
@@ -31,4 +31,4 @@ All Rust dependencies are audited in CI via `cargo-deny` (`deny.toml`) and `carg
 
 ## UI Assets
 
-Any icons, fonts, or visual assets added to Musictify must use permissive open licenses (e.g. MIT, Apache-2.0, SIL OFL, CC0) and be documented in this file before merge.
+Any icons, fonts, or visual assets added to Rustune must use permissive open licenses (e.g. MIT, Apache-2.0, SIL OFL, CC0) and be documented in this file before merge.

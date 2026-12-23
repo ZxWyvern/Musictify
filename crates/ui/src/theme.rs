@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use musictify_core::model::UiThemeConfig;
+use rustune_core::model::UiThemeConfig;
 
 /// Default translucent glass panel background color.
 pub const GLASS_BG: &str = "rgba(18, 18, 24, 0.65)";

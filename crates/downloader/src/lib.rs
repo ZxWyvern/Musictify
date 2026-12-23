@@ -1,4 +1,4 @@
-//! Safe downloader utilities and `yt-dlp` sidecar runner for Musictify.
+//! Safe downloader utilities and `yt-dlp` sidecar runner for Rustune.
 //!
 //! Enforces strict HTTPS YouTube URL validation, cross-platform filename sanitization,
 //! SHA-256 verification, exponential backoff, and direct argv-only subprocess execution.

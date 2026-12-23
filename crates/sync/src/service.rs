@@ -1,4 +1,4 @@
-use musictify_core::{CoreError, CoreResult, SecretStore};
+use rustune_core::{CoreError, CoreResult, SecretStore};
 
 use crate::cookies::filter_youtube_cookies;
 

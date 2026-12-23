@@ -1,6 +1,6 @@
 //! Local SQLite (WAL + FTS5) library storage, migrations, and parallel folder scanner.
 //!
-//! This crate never depends on `musictify-ui`.
+//! This crate never depends on `rustune-ui`.
 
 pub mod db;
 pub mod error;
@@ -16,9 +16,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use musictify_core::{
-        DownloadItem, DownloadStatus, PlayEvent, Playlist, PlaylistSource, Track,
-    };
+    use rustune_core::{DownloadItem, DownloadStatus, PlayEvent, Playlist, PlaylistSource, Track};
     use tempfile::tempdir;
 
     use super::*;

@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Musictify is currently in active pre-`v1.0` development. Security fixes are applied to the latest `main` branch and the most recent tagged release.
+Rustune is currently in active pre-`v1.0` development. Security fixes are applied to the latest `main` branch and the most recent tagged release.
 
 ## Reporting a Vulnerability
 
@@ -18,7 +18,7 @@ Maintainers aim to acknowledge reports within **5 business days** and coordinate
 
 ## Security Model & High-Priority Areas
 
-Musictify enforces the following invariants — violations are treated as security bugs:
+Rustune enforces the following invariants — violations are treated as security bugs:
 
 - **Zero plaintext secrets:** Tokens and YT Music session cookies must live strictly in the OS Keyring (`keyring` crate). No fallback to JSON, TOML, SQLite, logs, or CLI arguments.
 - **Strict cookie scoping:** Only `music.youtube.com` and `.youtube.com` cookies are kept; all other domains are discarded immediately.

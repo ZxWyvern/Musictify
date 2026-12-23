@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
-use musictify_core::{PlayEvent, Track};
+use rustune_core::{PlayEvent, Track};
 
 /// Configuration for deterministic Smart Shuffle (PRD F-24, F-25, F-26).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

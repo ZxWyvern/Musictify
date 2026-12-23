@@ -1,4 +1,4 @@
-# Musictify Roadmap
+# Rustune Roadmap
 
 Estimated timeline: **12–14 months** part-time (10–15 hr/week), or **7–10 months** full-time.
 Each phase ships as a tagged semantic release with a changelog. **The next phase does not start until the current phase gate passes.**

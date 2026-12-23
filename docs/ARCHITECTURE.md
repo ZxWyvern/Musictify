@@ -1,4 +1,4 @@
-# Musictify Architecture
+# Rustune Architecture
 
 This document describes the 8-crate Cargo workspace, thread isolation model, SQLite storage/FTS5/migration strategy, and library portability guarantees.
 
@@ -8,18 +8,18 @@ See also: [CONTEXT.md](../CONTEXT.md) · [PRD v2.1](prd/PRD_v2.1.md) · [ADRs](a
 
 ## 1. Eight-Crate Cargo Workspace
 
-Musictify separates pure-Rust core logic from UI and pragmatic external integrations so the core stays portable across operating systems and testable in headless CI environments.
+Rustune separates pure-Rust core logic from UI and pragmatic external integrations so the core stays portable across operating systems and testable in headless CI environments.
 
 ```mermaid
 flowchart TD
-    UI["musictify-ui\n(desktop shell / CLI MVP)"]
-    CORE["musictify-core\n(models, traits, errors, config)"]
-    AUDIO["musictify-audio\n(ringbuf, queue, engine, NO tokio)"]
-    LIB["musictify-library\n(rusqlite WAL + FTS5, scanner, normalizer)"]
-    DL["musictify-downloader\n(yt-dlp sidecar, URL validator, queue)"]
-    SYNC["musictify-sync\n(YT Music cookie auth, sync)"]
-    STATS["musictify-stats\n(play history, charts, Smart Shuffle)"]
-    PLAT["musictify-platform\n(SMTC/MPRIS, tray, OS keyring)"]
+    UI["rustune-ui\n(desktop shell / CLI MVP)"]
+    CORE["rustune-core\n(models, traits, errors, config)"]
+    AUDIO["rustune-audio\n(ringbuf, queue, engine, NO tokio)"]
+    LIB["rustune-library\n(rusqlite WAL + FTS5, scanner, normalizer)"]
+    DL["rustune-downloader\n(yt-dlp sidecar, URL validator, queue)"]
+    SYNC["rustune-sync\n(YT Music cookie auth, sync)"]
+    STATS["rustune-stats\n(play history, charts, Smart Shuffle)"]
+    PLAT["rustune-platform\n(SMTC/MPRIS, tray, OS keyring)"]
 
     UI --> CORE
     UI --> AUDIO
@@ -43,9 +43,9 @@ flowchart TD
 
 ### Dependency Rules (Enforced)
 
-1. **`musictify-ui` may depend on all other crates.**
-2. **`musictify-core`, `musictify-audio`, and `musictify-library` MUST NEVER depend on `musictify-ui`.**
-3. **`musictify-audio` MUST NEVER depend on `tokio`.** This guarantees the audio playback path cannot be linked into or stalled by async runtime scheduling.
+1. **`rustune-ui` may depend on all other crates.**
+2. **`rustune-core`, `rustune-audio`, and `rustune-library` MUST NEVER depend on `rustune-ui`.**
+3. **`rustune-audio` MUST NEVER depend on `tokio`.** This guarantees the audio playback path cannot be linked into or stalled by async runtime scheduling.
 
 ---
 
@@ -120,7 +120,7 @@ PRAGMA foreign_keys = ON;
 ### Safe Migrations
 
 1. Migrations are numbered SQL files embedded in the binary (starting with `0001_init.sql`).
-2. Before applying a newer schema version on startup, Musictify copies `library.db` to `library.db.bak.<version>`.
+2. Before applying a newer schema version on startup, Rustune copies `library.db` to `library.db.bak.<version>`.
 3. Each migration executes inside a single SQLite transaction.
 4. On any error, the database is restored from backup and a clear error is surfaced to the user.
 5. CI tests migrations against sample databases from earlier schema versions.

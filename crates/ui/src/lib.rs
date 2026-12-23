@@ -1,6 +1,8 @@
-//! `musictify-ui` — glassmorphism theme engine, WCAG AA contrast helpers,
-//! and Performance Mode monitor backing the `musictify` MVP binary.
+//! `rustune-ui` — glassmorphism theme engine, WCAG AA contrast helpers,
+//! and Performance Mode monitor backing the `rustune` MVP binary.
 
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod theme;
 
 pub use theme::{

@@ -1,25 +1,25 @@
-//! `musictify` — MVP CLI wired across the 8-crate Musictify workspace.
+//! `rustune` — MVP CLI wired across the 8-crate Rustune workspace.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use musictify_audio::{split_pcm_ring, AudioEngine, PlaybackState};
-use musictify_core::model::AppConfig;
-use musictify_downloader::{sanitize_filename, validate_youtube_url};
-use musictify_library::{scan_directory, LibraryDb, SUPPORTED_EXTENSIONS};
-use musictify_platform::{NoopMediaController, SystemKeyringStore};
-use musictify_stats::{compute_summary, smart_shuffle, top_tracks, SmartShuffleConfig};
-use musictify_sync::EXPERIMENTAL_COOKIE_AUTH_WARNING;
-use musictify_ui::{
+use rustune_audio::{split_pcm_ring, AudioEngine, PlaybackState};
+use rustune_core::model::AppConfig;
+use rustune_downloader::{sanitize_filename, validate_youtube_url};
+use rustune_library::{scan_directory, LibraryDb, SUPPORTED_EXTENSIONS};
+use rustune_platform::{NoopMediaController, SystemKeyringStore};
+use rustune_stats::{compute_summary, smart_shuffle, top_tracks, SmartShuffleConfig};
+use rustune_sync::EXPERIMENTAL_COOKIE_AUTH_WARNING;
+use rustune_ui::{
     contrast_ratio, needs_dark_scrim, GLASS_BG, GLASS_BORDER, MIN_CONTRAST_RATIO,
     PERFORMANCE_FPS_THRESHOLD, PERFORMANCE_WINDOW_SECS,
 };
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "musictify",
+    name = "rustune",
     version,
     about = "Local-first, offline-strict desktop music player (MVP CLI)"
 )]
@@ -95,7 +95,7 @@ fn cmd_doctor() -> Result<()> {
     let keyring = SystemKeyringStore::default();
     let base_contrast = contrast_ratio("#FFFFFF", "#121218").unwrap_or(0.0);
 
-    println!("Musictify Doctor");
+    println!("Rustune Doctor");
     println!("================");
     println!("Version:              {}", env!("CARGO_PKG_VERSION"));
     println!(

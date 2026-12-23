@@ -1,5 +1,5 @@
 {
-  "name": "musictify-dev",
-  "description": "Idempotent, non-interactive development environment setup for Musictify (Rust offline-first music player workspace).",
+  "name": "rustune-dev",
+  "description": "Idempotent, non-interactive development environment setup for Rustune (Rust offline-first music player workspace).",
   "install": "set -e; if command -v rustup >/dev/null 2>&1; then rustup component add rustfmt clippy || true; else echo 'rustup not found; assuming preinstalled Rust toolchain'; fi; if command -v cargo >/dev/null 2>&1; then cargo --version; rustc --version; rustfmt --version || echo 'warning: rustfmt missing'; cargo clippy --version || echo 'warning: clippy missing'; else echo 'error: cargo is required' >&2; exit 1; fi; command -v pkg-config >/dev/null 2>&1 && echo 'pkg-config: ok' || echo 'pkg-config: optional (not installed)'; command -v sqlite3 >/dev/null 2>&1 && echo 'sqlite3: ok' || echo 'sqlite3: optional (bundled via rusqlite)'; if [ \"$(uname -s)\" = \"Linux\" ]; then (pkg-config --exists alsa 2>/dev/null || [ -f /usr/include/alsa/asoundlib.h ]) && echo 'libasound2-dev: ok' || echo 'libasound2-dev: optional (not required for default headless build)'; fi"
 }

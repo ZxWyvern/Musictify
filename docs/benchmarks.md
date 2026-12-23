@@ -1,4 +1,4 @@
-# Musictify Benchmarks
+# Rustune Benchmarks
 
 Tracking log for PRD §8 performance KPIs and memory budgets. Update this file before every tagged release and after any Phase 0 spike measurement.
 

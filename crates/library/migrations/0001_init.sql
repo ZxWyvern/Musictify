@@ -1,4 +1,4 @@
--- Musictify Library Schema v1 (PRD §6.1)
+-- Rustune Library Schema v1 (PRD §6.1)
 
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,

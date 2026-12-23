@@ -1,7 +1,7 @@
-//! `musictify-audio` — lock-free PCM ring buffer, queue manager, and
+//! `rustune-audio` — lock-free PCM ring buffer, queue manager, and
 //! headless-safe audio engine.
 //!
-//! Strictly isolated from `tokio` and `musictify-ui`.
+//! Strictly isolated from `tokio` and `rustune-ui`.
 
 pub mod engine;
 pub mod queue;

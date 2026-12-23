@@ -1,4 +1,4 @@
-# Musictify Engineering Workflow
+# Rustune Engineering Workflow
 
 Long-term engineering practices for maintainers and contributors.
 
@@ -57,7 +57,7 @@ Existing ADRs: [`0001`](adr/0001-workspace-architecture.md) · [`0002`](adr/0002
 
 - The `yt-dlp` binary is **never** vendored into the repo or release installer.
 - When YouTube changes break downloads (`R-01`), users update via the built-in verified auto-updater (HTTPS download from official `yt-dlp/yt-dlp` GitHub Releases + `SHA-256` verification against official `SHA2-256SUMS`, keeping the previous binary for rollback).
-- Do not ship an emergency Musictify app release purely to bump `yt-dlp` unless the sidecar invocation flags or release URL format changed.
+- Do not ship an emergency Rustune app release purely to bump `yt-dlp` unless the sidecar invocation flags or release URL format changed.
 - Offline Strict mode skips all `yt-dlp` update checks.
 
 ## 7. Community Issue Triage

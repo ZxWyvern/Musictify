@@ -1,6 +1,6 @@
-# Contributing to Musictify
+# Contributing to Rustune
 
-Thanks for helping build Musictify! Whether you are fixing a typo, improving metadata normalization, writing tests, or tackling a feature, you are welcome here.
+Thanks for helping build Rustune! Whether you are fixing a typo, improving metadata normalization, writing tests, or tackling a feature, you are welcome here.
 
 ---
 
@@ -22,15 +22,15 @@ cargo test --workspace
 Try the MVP CLI:
 
 ```bash
-cargo run -p musictify-ui --bin musictify -- doctor
+cargo run -p rustune-ui --bin rustune -- doctor
 ```
 
 ## 2. Architecture Rules to Respect
 
 Before submitting a PR, keep these workspace invariants intact:
 
-- **`musictify-core`, `musictify-audio`, and `musictify-library` MUST NOT depend on `musictify-ui`.**
-- **`musictify-audio` MUST NOT depend on `tokio`.**
+- **`rustune-core`, `rustune-audio`, and `rustune-library` MUST NOT depend on `rustune-ui`.**
+- **`rustune-audio` MUST NOT depend on `tokio`.**
 - **No `sh -c` or `cmd /C`** anywhere in the codebase — use `tokio::process::Command` with separate `.arg(...)` calls.
 - **No plaintext secrets** (tokens/cookies) in JSON, TOML, SQLite, logs, or error messages.
 - **No bundled `yt-dlp`** binaries in commits or PRs.
@@ -57,7 +57,7 @@ For large architectural changes, please open an issue or short ADR under `docs/a
 
 ## 4. Good Areas for New Contributors
 
-- Metadata normalizer rules (`musictify-library`)
+- Metadata normalizer rules (`rustune-library`)
 - UI themes, icons, and accessibility improvements (WCAG AA `4.5:1`)
 - Documentation and translations (Indonesian / English)
 - Unit tests and `good first issue` / `help wanted` items

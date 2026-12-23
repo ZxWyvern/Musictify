@@ -1,6 +1,6 @@
 ---
 name: Good first issue
-about: Scoped, beginner-friendly task for new Rust contributors to Musictify
+about: Scoped, beginner-friendly task for new Rust contributors to Rustune
 title: "[Good First Issue] "
 labels: good first issue, help wanted
 assignees: ""
@@ -10,7 +10,7 @@ assignees: ""
 A concise, well-scoped description of what needs to be done.
 
 ## Why This Matters
-Brief context on how this helps Musictify (e.g. metadata normalizer edge case, docs, theme token, UI label, unit test).
+Brief context on how this helps Rustune (e.g. metadata normalizer edge case, docs, theme token, UI label, unit test).
 
 ## Where to Start
 - Relevant crate / files:
@@ -30,4 +30,4 @@ Brief context on how this helps Musictify (e.g. metadata normalizer edge case, d
 Optional pointers, examples, or edge cases to watch out for.
 
 ## Need Help?
-Comment on this issue to claim it or ask questions — welcome to Musictify!
+Comment on this issue to claim it or ask questions — welcome to Rustune!

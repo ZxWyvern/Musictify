@@ -1,9 +1,9 @@
 [package]
-name = "musictify-core"
+name = "rustune-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Core domain models, errors, traits, and metadata normalizers for Musictify."
+description = "Core domain models, errors, traits, and metadata normalizers for Rustune."
 
 [dependencies]
 serde.workspace = true

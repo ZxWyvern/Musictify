@@ -1,13 +1,13 @@
 ---
 name: Feature request
-about: Propose a new feature or enhancement aligned with Musictify's offline-first vision
+about: Propose a new feature or enhancement aligned with Rustune's offline-first vision
 title: "[Feature] "
 labels: enhancement, needs-design
 assignees: ""
 ---
 
 ## Problem / Motivation
-What user problem does this solve? Does it fit Musictify's offline-first, zero-telemetry, native-performance principles?
+What user problem does this solve? Does it fit Rustune's offline-first, zero-telemetry, native-performance principles?
 
 ## Proposed Solution
 Describe the desired behavior, UX, or API.

@@ -1,9 +1,9 @@
 //! OS media transport controller hooks (SMTC on Windows, MPRIS on Linux)
 //! and system tray state representation.
 
-use musictify_core::error::CoreResult;
-use musictify_core::model::Track;
-use musictify_core::traits::MediaController;
+use rustune_core::error::CoreResult;
+use rustune_core::model::Track;
+use rustune_core::traits::MediaController;
 use serde::{Deserialize, Serialize};
 
 /// Current presentation state for the system tray icon/menu.

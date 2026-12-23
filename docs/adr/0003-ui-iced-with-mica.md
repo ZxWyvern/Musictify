@@ -6,7 +6,7 @@
 
 ## Context
 
-Musictify targets a `< 500 ms` cold start (`< 1 s` pass) and `130–200 MB` total active RAM (`250 MB` pass) on Windows 11 with a Spotify-style glassmorphism layout. WebView-based toolkits (e.g. Dioxus Desktop with WebView2) simplify CSS styling but add roughly `100–150 MB` RAM and `0.8–1.5 s` cold-start latency. Slint requires additional license review before adoption.
+Rustune targets a `< 500 ms` cold start (`< 1 s` pass) and `130–200 MB` total active RAM (`250 MB` pass) on Windows 11 with a Spotify-style glassmorphism layout. WebView-based toolkits (e.g. Dioxus Desktop with WebView2) simplify CSS styling but add roughly `100–150 MB` RAM and `0.8–1.5 s` cold-start latency. Slint requires additional license review before adoption.
 
 ## Decision
 
