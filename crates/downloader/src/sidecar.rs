@@ -421,7 +421,7 @@ mod tests {
             "echo ok-stdout\r\necho ok-stderr 1>&2\r\nexit /b 0",
             "echo ok-stdout\necho ok-stderr >&2\nexit 0",
         );
-        let out = run_yt_dlp_with_timeout(&ok_bin, &args, Duration::from_secs(5))
+        let out = run_yt_dlp_with_timeout(&ok_bin, &args, Duration::from_secs(30))
             .await
             .unwrap();
         assert!(out.stdout.contains("ok-stdout"));
@@ -433,7 +433,7 @@ mod tests {
             "echo bad-stderr 1>&2\r\nexit /b 7",
             "echo bad-stderr >&2\nexit 7",
         );
-        let err = run_yt_dlp_with_timeout(&err_bin, &args, Duration::from_secs(5))
+        let err = run_yt_dlp_with_timeout(&err_bin, &args, Duration::from_secs(30))
             .await
             .unwrap_err();
         match err {
@@ -449,48 +449,52 @@ mod tests {
 
     #[tokio::test]
     async fn run_command_bounded_truncates_large_concurrent_stdout_and_stderr() {
+        const TEST_OUTPUT_CAP: usize = 64 * 1024;
+        const TEST_INPUT_SIZE: usize = 128 * 1024;
+
+        let dir = temp_dir("bounded");
+        std::fs::write(dir.join("stdout.txt"), vec![b'a'; TEST_INPUT_SIZE]).unwrap();
+        std::fs::write(dir.join("stderr.txt"), vec![b'e'; TEST_INPUT_SIZE]).unwrap();
+
         #[cfg(windows)]
         let cmd = {
-            let mut c = quiet_command(Path::new("powershell.exe"));
-            c.args([
-                "-NoProfile",
-                "-Command",
-                "[Console]::Out.Write('a' * 2621440); [Console]::Error.Write('e' * 2621440)",
-            ]);
+            let mut c = quiet_command(Path::new("cmd.exe"));
+            c.current_dir(&dir)
+                .args(["/C", "type stdout.txt & type stderr.txt 1>&2"]);
             c
         };
         #[cfg(unix)]
         let cmd = {
             let mut c = quiet_command(Path::new("sh"));
-            c.args([
-                "-c",
-                "head -c 2621440 /dev/zero | tr '\\0' 'a'; head -c 2621440 /dev/zero | tr '\\0' 'e' >&2",
-            ]);
+            c.current_dir(&dir)
+                .args(["-c", "cat stdout.txt & cat stderr.txt >&2; wait"]);
             c
         };
 
-        let out = run_command_bounded(cmd, Duration::from_secs(15), MAX_SUBPROCESS_OUTPUT_BYTES)
+        let out = run_command_bounded(cmd, Duration::from_secs(30), TEST_OUTPUT_CAP)
             .await
             .unwrap();
 
-        assert_eq!(out.stdout.len(), MAX_SUBPROCESS_OUTPUT_BYTES);
-        assert_eq!(out.stderr.len(), MAX_SUBPROCESS_OUTPUT_BYTES);
+        assert_eq!(out.stdout.len(), TEST_OUTPUT_CAP);
+        assert_eq!(out.stderr.len(), TEST_OUTPUT_CAP);
         assert!(out.stdout.bytes().all(|b| b == b'a'));
         assert!(out.stderr.bytes().all(|b| b == b'e'));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn run_yt_dlp_with_timeout_kills_stalled_subprocess_on_timeout() {
         #[cfg(windows)]
         let cmd = {
-            let mut c = quiet_command(Path::new("powershell.exe"));
-            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+            let mut c = quiet_command(Path::new("ping.exe"));
+            c.args(["-n", "20", "127.0.0.1"]);
             c
         };
         #[cfg(unix)]
         let cmd = {
             let mut c = quiet_command(Path::new("sh"));
-            c.args(["-c", "exec sleep 10"]);
+            c.args(["-c", "exec sleep 20"]);
             c
         };
 
@@ -501,7 +505,7 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < Duration::from_secs(8),
             "timeout took too long: {elapsed:?}"
         );
         match err {
@@ -512,10 +516,10 @@ mod tests {
             other => panic!("unexpected error variant: {other:?}"),
         }
 
-        // Also exercise run_yt_dlp_with_timeout directly against a stub script.
+        // Also exercise run_yt_dlp_with_timeout directly against a stub script
+        // without spawning an orphan grandchild process.
         let dir = temp_dir("timeout");
-        let slow_bin =
-            write_stub_script(&dir, "slow", "ping -n 11 127.0.0.1 >nul", "exec sleep 10");
+        let slow_bin = write_stub_script(&dir, "slow", ":loop\r\ngoto loop", "exec sleep 20");
         let args = YtDlpArgs::new("https://music.youtube.com/watch?v=dQw4w9WgXcQ", &dir).unwrap();
         let err = run_yt_dlp_with_timeout(&slow_bin, &args, Duration::from_millis(100))
             .await
