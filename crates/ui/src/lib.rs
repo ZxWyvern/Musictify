@@ -16,6 +16,8 @@ pub mod settings;
 #[cfg(feature = "gui")]
 pub mod style;
 pub mod theme;
+#[cfg(feature = "gui")]
+pub mod window_icon;
 
 pub use theme::{
     contrast_ratio, default_theme_config, needs_dark_scrim, parse_hex_rgb, relative_luminance,

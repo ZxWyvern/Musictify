@@ -7,6 +7,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use rustune_ui::gui::RustuneApp;
+use rustune_ui::window_icon;
 
 fn main() -> iced::Result {
     iced::application(RustuneApp::new, RustuneApp::update, RustuneApp::view)
@@ -17,6 +18,7 @@ fn main() -> iced::Result {
             decorations: false,
             size: iced::Size::new(1200.0, 760.0),
             min_size: Some(iced::Size::new(860.0, 560.0)),
+            icon: window_icon::taskbar_icon(),
             ..Default::default()
         })
         .run()
