@@ -6,6 +6,7 @@ license = "MIT"
 description = "OS integration adapters (keyring, SMTC/MPRIS media controls, tray state) for Rustune."
 
 [dependencies]
+keyring = { version = "3", features = ["windows-native", "sync-secret-service", "apple-native"] }
 rustune-core = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }

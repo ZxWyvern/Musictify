@@ -83,25 +83,49 @@ impl SystemKeyringStore {
         &self.service_name
     }
 
-    fn unavailable(&self) -> CoreError {
+    fn map_keyring_error(&self, err: keyring::Error) -> CoreError {
         CoreError::KeyringUnavailable(format!(
-            "OS keyring backend unavailable for service '{}'; refusing plaintext file fallback",
+            "OS keyring error for service '{}': {err}; refusing plaintext file fallback",
             self.service_name
         ))
     }
 }
 
 impl SecretStore for SystemKeyringStore {
-    fn set_secret(&self, _key: &str, _value: &str) -> CoreResult<()> {
-        Err(self.unavailable())
+    fn set_secret(&self, key: &str, value: &str) -> CoreResult<()> {
+        if key.trim().is_empty() {
+            return Err(CoreError::InvalidInput("secret key cannot be empty".into()));
+        }
+        let entry =
+            keyring::Entry::new(&self.service_name, key).map_err(|e| self.map_keyring_error(e))?;
+        entry
+            .set_password(value)
+            .map_err(|e| self.map_keyring_error(e))
     }
 
-    fn get_secret(&self, _key: &str) -> CoreResult<Option<String>> {
-        Err(self.unavailable())
+    fn get_secret(&self, key: &str) -> CoreResult<Option<String>> {
+        if key.trim().is_empty() {
+            return Err(CoreError::InvalidInput("secret key cannot be empty".into()));
+        }
+        let entry =
+            keyring::Entry::new(&self.service_name, key).map_err(|e| self.map_keyring_error(e))?;
+        match entry.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(self.map_keyring_error(err)),
+        }
     }
 
-    fn delete_secret(&self, _key: &str) -> CoreResult<()> {
-        Err(self.unavailable())
+    fn delete_secret(&self, key: &str) -> CoreResult<()> {
+        if key.trim().is_empty() {
+            return Err(CoreError::InvalidInput("secret key cannot be empty".into()));
+        }
+        let entry =
+            keyring::Entry::new(&self.service_name, key).map_err(|e| self.map_keyring_error(e))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(self.map_keyring_error(err)),
+        }
     }
 }
 
@@ -135,20 +159,33 @@ mod tests {
 
     #[test]
     fn system_keyring_never_falls_back_to_plaintext() {
-        let store = SystemKeyringStore::default();
-        assert_eq!(store.service_name(), "com.zxwyvern.rustune");
+        let store = SystemKeyringStore::new("com.zxwyvern.rustune.test");
+        assert_eq!(store.service_name(), "com.zxwyvern.rustune.test");
+        assert!(matches!(
+            store.set_secret("  ", "secret"),
+            Err(CoreError::InvalidInput(_))
+        ));
 
-        assert!(matches!(
-            store.set_secret("token", "secret"),
-            Err(CoreError::KeyringUnavailable(_))
-        ));
-        assert!(matches!(
-            store.get_secret("token"),
-            Err(CoreError::KeyringUnavailable(_))
-        ));
-        assert!(matches!(
-            store.delete_secret("token"),
-            Err(CoreError::KeyringUnavailable(_))
-        ));
+        match store.set_secret("probe-token", "secret") {
+            Ok(()) => {
+                assert_eq!(
+                    store.get_secret("probe-token").unwrap(),
+                    Some("secret".to_string())
+                );
+                store.delete_secret("probe-token").unwrap();
+                assert_eq!(store.get_secret("probe-token").unwrap(), None);
+            }
+            Err(CoreError::KeyringUnavailable(_)) => {
+                assert!(matches!(
+                    store.get_secret("probe-token"),
+                    Err(CoreError::KeyringUnavailable(_))
+                ));
+                assert!(matches!(
+                    store.delete_secret("probe-token"),
+                    Err(CoreError::KeyringUnavailable(_))
+                ));
+            }
+            Err(other) => panic!("unexpected keyring error: {other}"),
+        }
     }
 }
