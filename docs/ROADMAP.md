@@ -31,7 +31,7 @@ flowchart LR
 | **Phase 2** | `v0.2` | `F-10`–`F-16`, `F-19`, v4 `yt_video_id` dedup | **Implemented** (Windows-first GUI + core queue/sidecar tests in CI) | First-run consent gate; SHA-256 verified `yt-dlp` sidecar (300s timeout); 3 parallel downloads with 0 audio stutter; deduplication by `yt_video_id` |
 | **Phase 3** | `v0.3` | `F-07`, `F-20`–`F-26`, `.musicbak`, focused media keys | **Implemented** (OS SMTC/MPRIS & native tray icon remain **Future / Deferred**) | Auto-organization by artist/genre; bulk tag editor; Smart Shuffle; hardened portable backup restore; media keys & tray working |
 | **Phase 4** | `v0.4` | `F-17`, `F-18`, play history, time summaries, top charts | **Implemented / Experimental** (`F-17`/`F-18` cookie auth experimental via OS Keyring) | Experimental cookie auth in OS Keyring only; incremental playlist sync; local play recording & dashboard |
-| **Phase 5** | `v1.0` | Listening Clock/Streak, underrun telemetry, manual Performance Mode, synced lyrics, self-updater; `F-09`, Recap Card, `window-vibrancy`, RAM audit | **In Progress** (Clock/Streak, telemetry, manual Performance Mode, lyrics, updater **Implemented**; `F-09`, Recap Card, Mica/auto-FPS, 8h/`<= 250 MB` hardware audit **Pending**) | Full §8 KPI & `<= 250 MB` active RAM audit passed on discrete + integrated GPU Windows 11 reference machines |
+| **Phase 5** | `v1.0` | Listening Clock/Streak, underrun telemetry, manual Performance Mode, synced lyrics, self-updater, `F-09` ReplayGain; Recap Card, `window-vibrancy`, RAM audit | **In Progress** (Clock/Streak, telemetry, manual Performance Mode, lyrics, updater, `F-09` ReplayGain **Implemented**; Recap Card, Mica/auto-FPS, 8h/`<= 250 MB` hardware audit **Pending**) | Full §8 KPI & `<= 250 MB` active RAM audit passed on discrete + integrated GPU Windows 11 reference machines |
 
 ---
 
@@ -49,7 +49,7 @@ flowchart LR
 | `F-06` | Custom playlists (CRUD, drag-and-drop, custom cover) | P0 | Phase 1 | **Implemented** (CRUD in GUI/DB; custom cover **Future / Deferred**) |
 | `F-07` | Export/import `.m3u8` | P1 | Phase 3 | **Implemented** (CLI + GUI) |
 | `F-08` | Instant search (FTS5 prefix) | P0 | Phase 1 | **Implemented** (15k-track benchmark **Pending**) |
-| `F-09` | ReplayGain normalization | P2 | Phase 5 | **Future / Deferred** |
+| `F-09` | ReplayGain normalization | P2 | Phase 5 | **Implemented** (track gain/peak tags + true-peak headroom + live GUI toggle) |
 
 ### YouTube Music Importer & Downloader (Phase 2 & 4)
 

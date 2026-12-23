@@ -253,6 +253,13 @@ impl RustuneApp {
             }
             Message::ToggleReplayGain => {
                 self.replay_gain_enabled = !self.replay_gain_enabled;
+                let current_path = if self.replay_gain_enabled {
+                    self.current_track()
+                        .and_then(|t| self.resolve_track_path(&t.file_path))
+                } else {
+                    None
+                };
+                self.apply_replay_gain_for_path(current_path.as_deref());
                 self.persist_settings();
                 self.status_message = if self.replay_gain_enabled {
                     "ReplayGain loudness normalization enabled (saved).".to_string()

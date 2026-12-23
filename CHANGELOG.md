@@ -25,6 +25,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
   - Listening Clock (24h UTC activity histogram) and Current/Longest Daily Streak analytics (`rustune-stats`) surfaced in `rustune-gui`.
   - Live audio path & lock-free ring buffer underrun telemetry card in the *Listening* view (`snap.underruns`).
   - Manual Performance Mode toggle in `rustune-gui` to disable ambient palette gradients.
+  - ReplayGain track loudness normalization (`F-09`) wired end-to-end: `lofty` `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_TRACK_PEAK` tag lookup (`rustune-library`), true-peak headroom scaling (`rustune-audio`), and persistent `rustune-gui` toggle with immediate live playback updates.
 - **Release Integrity (Audit P3):**
   - Added GitHub artifact build provenance attestations (`actions/attest-build-provenance@v2`) in `.github/workflows/release.yml` alongside `SHA256SUMS.txt`.
   - Clarified release artifact labels between the Windows x64 Desktop GUI + CLI portable ZIP and the Linux x64 CLI-only tarball.
@@ -41,7 +42,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 - **Verified in CI (`windows-latest` & `ubuntu-latest`):** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (default features), `cargo deny check`, and `cargo audit`.
 - **Built in Release Workflow:** Windows x64 GUI + CLI (`--features "gui,hardware-audio"`) and Linux x64 CLI (`rustune`).
-- **Upcoming / Deferred (not yet in `0.2.0`):** `F-02` Gapless playback, `F-09` ReplayGain normalization, Recap Card export, OS-native Mica/Acrylic (`window-vibrancy`) & automatic `< 45 FPS` Performance Mode trigger, OS-native SMTC/MPRIS & system tray icon, `64x64` cover-art color extraction, and full 15,000-track / 8-hour hardware reference machine KPI & `<= 250 MB` RAM audit (`docs/benchmarks.md`).
+- **Upcoming / Deferred (not yet in `0.2.0`):** `F-02` Gapless playback, Recap Card export, OS-native Mica/Acrylic (`window-vibrancy`) & automatic `< 45 FPS` Performance Mode trigger, OS-native SMTC/MPRIS & system tray icon, `64x64` cover-art color extraction, and full 15,000-track / 8-hour hardware reference machine KPI & `<= 250 MB` RAM audit (`docs/benchmarks.md`).
 
 ---
 

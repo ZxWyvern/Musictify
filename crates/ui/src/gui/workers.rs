@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use iced::Task;
+use rustune_audio::PlaybackCommand;
 use rustune_core::{PlayEvent, RepeatMode};
 use rustune_stats::is_valid_scrobble;
 
@@ -160,10 +161,7 @@ impl RustuneApp {
             return false;
         };
 
-        // ReplayGain hookup placeholder: once coordinator wires
-        // `rustune_library::read_replaygain_tags(&resolved)` and `rustune-audio`
-        // per-track gain scaling, apply normalized gain here when
-        // `self.replay_gain_enabled` is `true`.
+        self.apply_replay_gain_for_path(Some(&resolved));
 
         self.last_playback_error = None;
         self.playback_watch_ticks = 40;
@@ -254,6 +252,26 @@ impl RustuneApp {
         };
         let _ = self.db.record_play_event(&event);
     }
+
+    /// Reads optional ReplayGain tags for `path` and updates the live playback thread.
+    pub(super) fn apply_replay_gain_for_path(&self, path: Option<&Path>) {
+        let cmd = build_replay_gain_command(self.replay_gain_enabled, path);
+        if let Err(err) = self.player.send(cmd) {
+            tracing::debug!(error = %err, "could not send ReplayGain command");
+        }
+    }
+}
+
+/// Builds the [`PlaybackCommand`] to apply or clear ReplayGain normalization for `path`.
+pub(super) fn build_replay_gain_command(enabled: bool, path: Option<&Path>) -> PlaybackCommand {
+    if !enabled {
+        return PlaybackCommand::SetReplayGainDb(None);
+    }
+    let tags = path.and_then(rustune_library::read_replaygain_tags);
+    PlaybackCommand::SetReplayGain {
+        gain_db: tags.as_ref().and_then(|t| t.track_gain_db),
+        peak: tags.as_ref().and_then(|t| t.track_peak),
+    }
 }
 
 fn extract_sidecar_cover_dominant_color(audio_path: &Path) -> Option<String> {
@@ -275,4 +293,124 @@ fn extract_sidecar_cover_dominant_color(audio_path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use rustune_audio::{replay_gain_linear, PlaybackThread};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn id3v2_txxx_frame(description: &str, value: &str) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(1 + description.len() + 1 + value.len());
+        payload.push(0x00); // ISO-8859-1 encoding
+        payload.extend_from_slice(description.as_bytes());
+        payload.push(0x00);
+        payload.extend_from_slice(value.as_bytes());
+
+        let size = (payload.len() as u32).to_be_bytes();
+        let mut frame = Vec::with_capacity(10 + payload.len());
+        frame.extend_from_slice(b"TXXX");
+        frame.extend_from_slice(&size);
+        frame.extend_from_slice(&[0x00, 0x00]);
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    fn write_mp3_with_replaygain(path: &Path, gain: &str, peak: &str) {
+        let mut tag_body = id3v2_txxx_frame("REPLAYGAIN_TRACK_GAIN", gain);
+        tag_body.extend_from_slice(&id3v2_txxx_frame("REPLAYGAIN_TRACK_PEAK", peak));
+
+        let tag_len = tag_body.len() as u32;
+        let synchsafe = [
+            ((tag_len >> 21) & 0x7F) as u8,
+            ((tag_len >> 14) & 0x7F) as u8,
+            ((tag_len >> 7) & 0x7F) as u8,
+            (tag_len & 0x7F) as u8,
+        ];
+
+        let mut bytes = Vec::with_capacity(10 + tag_body.len() + 417);
+        bytes.extend_from_slice(b"ID3");
+        bytes.extend_from_slice(&[3, 0, 0]); // ID3v2.3.0, no flags
+        bytes.extend_from_slice(&synchsafe);
+        bytes.extend_from_slice(&tag_body);
+
+        // Single valid MPEG1 Layer III 128kbps 44.1kHz frame (417 bytes).
+        let mut mpeg_frame = vec![0u8; 417];
+        mpeg_frame[0] = 0xFF;
+        mpeg_frame[1] = 0xFB;
+        mpeg_frame[2] = 0x90;
+        mpeg_frame[3] = 0x00;
+        bytes.extend_from_slice(&mpeg_frame);
+
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn build_replay_gain_command_reads_tags_and_applies_to_playback_thread() {
+        let dir = tempdir().unwrap();
+        let mp3_path = dir.path().join("rg_wired.mp3");
+        write_mp3_with_replaygain(&mp3_path, "-6.42 dB", "0.9851");
+
+        match build_replay_gain_command(true, Some(&mp3_path)) {
+            PlaybackCommand::SetReplayGain { gain_db, peak } => {
+                assert_eq!(gain_db, Some(-6.42));
+                assert_eq!(peak, Some(0.9851));
+            }
+            other => panic!("expected SetReplayGain command, got {other:?}"),
+        }
+
+        match build_replay_gain_command(false, Some(&mp3_path)) {
+            PlaybackCommand::SetReplayGainDb(None) => {}
+            other => panic!("expected SetReplayGainDb(None), got {other:?}"),
+        }
+
+        let missing = dir.path().join("missing.mp3");
+        match build_replay_gain_command(true, Some(&missing)) {
+            PlaybackCommand::SetReplayGain {
+                gain_db: None,
+                peak: None,
+            } => {}
+            other => panic!("expected empty SetReplayGain for missing file, got {other:?}"),
+        }
+
+        let player = PlaybackThread::spawn().expect("spawn player thread");
+        player
+            .send(build_replay_gain_command(true, Some(&mp3_path)))
+            .unwrap();
+        let expected = replay_gain_linear(-6.42, Some(0.9851), true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = player.snapshot();
+            if (snap.replay_gain - expected).abs() < 1.0e-5 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ReplayGain {expected}, got {}",
+                snap.replay_gain
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        player
+            .send(build_replay_gain_command(false, Some(&mp3_path)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = player.snapshot();
+            if (snap.replay_gain - 1.0).abs() < 1.0e-6 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ReplayGain reset to 1.0, got {}",
+                snap.replay_gain
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
