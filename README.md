@@ -4,11 +4,11 @@ An **offline-first**, Spotify-style desktop music player with **glassmorphism** 
 
 Play, organize, search, and analyze your local music collection completely offline with zero telemetry and zero audio stutter. When online, optionally import and archive playlists from YouTube Music via a user-consented, SHA-256-verified `yt-dlp` sidecar.
 
-> **Repository:** <https://github.com/ZxWyvern/Rustune> · **Version:** `v0.1.5` · **Target Platform:** Windows 11 (Linux CLI available now; full Linux desktop port follows after `v1.0`) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
+> **Repository:** <https://github.com/ZxWyvern/Rustune> · **Version:** `v0.1.6` · **Target Platform:** Windows 11 (Linux CLI available now; full Linux desktop port follows after `v1.0`) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
 
 ---
 
-## What Works Right Now (`v0.1.5`)
+## What Works Right Now (`v0.1.6`)
 
 - **Liquid-glass GUI (`iced 0.14`)** — Frameless window with a custom title bar, translucent borderless panels, SVG icons, and a three-region layout: Your Library, main stage, and a toggleable Queue, plus a floating player bar. Run with `rustune-gui`.
 - **Theme hot reload** — Toggle *Hot reload* in the top bar to create `rustune_theme.json`. Colors, glass opacity, and corner radii update live on save. Invalid edits are reported and the last valid theme stays active.
@@ -18,7 +18,8 @@ Play, organize, search, and analyze your local music collection completely offli
 - **Rich local metadata (`lofty 0.26`)** — Parallel folder scanning with normalized tags including `genre`, plus fallback to `yt-dlp` `.info.json` sidecar metadata. Supports `mp3`, `flac`, `opus`, `m4a`, and `ogg`; legacy `.webm` tracks are ignored because the native decoder has no Opus support.
 - **SQLite WAL + FTS5 library (migrations v1-v3)** — Fast prefix search across tracks, artists, and albums with safe, versioned schema migrations, plus local `track_lyrics` caching.
 - **Dynamic synced lyrics (LRCLIB + local `.lrc`)** — Automatically fetches timestamped lyrics when Online and caches them to SQLite for offline playback, with active-line highlighting, auto-scroll, and click-to-seek.
-- **Global app update alert** — Checks GitHub Releases when Online (and via `rustune check-update --online`) and displays a prominent update warning banner on older versions.
+- **Global app update & SHA-256 self-updater** — Checks GitHub Releases when Online, warns on older versions, and downloads + verifies (`SHA256SUMS.txt`) + applies updates in-app.
+- **First-run install wizard & uninstaller** — Installs to your user directory (`%LOCALAPPDATA%\Programs\Rustune` on Windows) with Start Menu/Desktop shortcuts and Windows Add/Remove Programs (`--uninstall` / `rustune uninstall`), keeping user data in `%APPDATA%\Rustune` safe by default.
 - **Persistent app data & auto-migration** — Library DB, settings, themes, `yt-dlp` binary, and default `downloads/` live in your OS user data directory (`%APPDATA%\Rustune` on Windows), with automatic first-run migration from older portable folders so updates keep all your music and settings.
 - **YouTube import via verified `yt-dlp` sidecar** — Paste a track or playlist URL on the Downloads page. Rustune can download `yt-dlp` from official GitHub Releases, verify it against `SHA2-256SUMS`, keep a `.bak` for rollback, and update it later. Audio is saved as native AAC/`m4a` by video ID (sources without a decodable AAC track fail with a clear error instead of silently falling back to `.webm`), and titles, artists, and durations are read from `yt-dlp` metadata. The Downloads page shows per-song progress with title, status, progress bar, bytes, speed/ETA, and per-item errors. Needs explicit consent and Offline Strict turned off. No `ffmpeg` required. GUI preferences (library roots, download folder, consent, Offline Strict) persist in `rustune_settings.json`.
 - **Portable playlists & backups** — Export/import `.m3u8` playlists and full `.musicbak` library backup/restore bundles (CLI).
