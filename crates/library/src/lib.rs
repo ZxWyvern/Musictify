@@ -1,0 +1,170 @@
+//! Local SQLite (WAL + FTS5) library storage, migrations, and parallel folder scanner.
+//!
+//! This crate never depends on `musictify-ui`.
+
+pub mod db;
+pub mod error;
+pub mod repo;
+pub mod scanner;
+
+pub use db::{LibraryDb, Migration, MIGRATIONS};
+pub use error::LibraryError;
+pub use scanner::{scan_directory, ScanSummary, SUPPORTED_EXTENSIONS};
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use musictify_core::{
+        DownloadItem, DownloadStatus, PlayEvent, Playlist, PlaylistSource, Track,
+    };
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn sample_track(id: &str, title: &str, artist: &str, path: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            artists: Vec::new(),
+            album: Some("Discovery".to_string()),
+            file_path: path.to_string(),
+            duration_ms: 210_000,
+            file_size_bytes: 1_024,
+            modified_at_ms: 1_700_000_000_000,
+            format: "flac".to_string(),
+            content_hash: None,
+            added_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn migration_creates_backup_and_restores_on_failure() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let db = LibraryDb::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 1);
+
+        let track = sample_track("t1", "One More Time", "Daft Punk", "daft.flac");
+        db.upsert_track(&track).unwrap();
+
+        let bad_migration = [Migration {
+            version: 2,
+            sql: "INVALID SQL SYNTAX THAT MUST FAIL;",
+        }];
+        let err = db.run_migrations(&bad_migration);
+        assert!(err.is_err());
+
+        let backup_path = Path::new(&format!("{}.bak.2", db_path.display())).to_path_buf();
+        assert!(
+            backup_path.exists(),
+            "expected migration backup at {}",
+            backup_path.display()
+        );
+        assert_eq!(db.schema_version().unwrap(), 1);
+    }
+
+    #[test]
+    fn fts5_prefix_search_and_artist_normalization() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.upsert_track(&sample_track(
+            "t1",
+            "Midnight City",
+            "M83 feat. Zola Jesus - Topic",
+            "m83/midnight.flac",
+        ))
+        .unwrap();
+        db.upsert_track(&sample_track(
+            "t2",
+            "Harder Better Faster",
+            "Daft Punk",
+            "daft/hbf.mp3",
+        ))
+        .unwrap();
+
+        let results = db.search_tracks("Midn", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Midnight City");
+        assert_eq!(results[0].artists, vec!["M83", "Zola Jesus"]);
+
+        let page = db.list_tracks(0, 1).unwrap();
+        assert_eq!(page.len(), 1);
+    }
+
+    #[test]
+    fn playlist_play_history_and_download_queue_crud() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.upsert_track(&sample_track("t1", "Song A", "Artist A", "a.mp3"))
+            .unwrap();
+
+        let pl = Playlist {
+            id: "p1".into(),
+            name: "Favorites".into(),
+            description: Some("Top picks".into()),
+            source: PlaylistSource::Local,
+            track_ids: vec![],
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        db.create_playlist(&pl).unwrap();
+        db.add_track_to_playlist("p1", "t1").unwrap();
+
+        let playlists = db.list_playlists().unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].track_ids, vec!["t1"]);
+
+        db.record_play_event(&PlayEvent {
+            id: "e1".into(),
+            track_id: "t1".into(),
+            artist: "Artist A".into(),
+            started_at_ms: 5_000,
+            listened_ms: 60_000,
+            duration_ms: 180_000,
+            completed: false,
+            skipped: false,
+        })
+        .unwrap();
+        let events = db.list_play_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+
+        db.enqueue_download(&DownloadItem {
+            id: "d1".into(),
+            url: "https://music.youtube.com/watch?v=abc".into(),
+            target_filename: "Artist A - Song A.opus".into(),
+            status: DownloadStatus::Queued,
+            attempts: 0,
+            progress: 0.0,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn incremental_scanner_indexes_supported_formats_and_skips_unchanged() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Daft Punk - Voyager.flac"), b"fake-flac").unwrap();
+        fs::write(root.join("Nujabes - Feather.opus"), b"fake-opus").unwrap();
+        fs::write(root.join("notes.txt"), b"ignore me").unwrap();
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        let first = scan_directory(&db, root).unwrap();
+        assert_eq!(first.discovered, 2);
+        assert_eq!(first.indexed, 2);
+        assert_eq!(first.skipped, 0);
+
+        let second = scan_directory(&db, root).unwrap();
+        assert_eq!(second.discovered, 2);
+        assert_eq!(second.indexed, 0);
+        assert_eq!(second.skipped, 2);
+
+        let found = db.search_tracks("Voy", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].artist, "Daft Punk");
+        assert_eq!(found[0].title, "Voyager");
+        assert_eq!(found[0].file_path, "Daft Punk - Voyager.flac");
+    }
+}

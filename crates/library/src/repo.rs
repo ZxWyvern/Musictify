@@ -1,0 +1,451 @@
+use std::collections::HashMap;
+
+use chrono::Utc;
+use musictify_core::normalizer::split_artists;
+use musictify_core::{
+    CoreError, CoreResult, DownloadItem, LibraryStore, PlayEvent, Playlist, PlaylistSource, Track,
+};
+use rusqlite::{params, Connection};
+
+use crate::db::LibraryDb;
+use crate::error::LibraryError;
+
+impl LibraryDb {
+    /// Inserts or updates a track and synchronizes its normalized `track_artists` rows.
+    pub fn upsert_track(&self, track: &Track) -> Result<(), LibraryError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        upsert_track_tx(&tx, track)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns a paginated list of tracks ordered by title ascending.
+    pub fn list_tracks(&self, offset: usize, limit: usize) -> Result<Vec<Track>, LibraryError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, artist, album, file_path, duration_ms,
+                    file_size_bytes, modified_at_ms, format, content_hash, added_at_ms
+             FROM tracks
+             ORDER BY LOWER(title) ASC, id ASC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+
+        let rows = stmt.query_map(params![limit as i64, offset as i64], row_to_track)?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            let mut track = row?;
+            track.artists = load_track_artists(&conn, &track.id)?;
+            tracks.push(track);
+        }
+        Ok(tracks)
+    }
+
+    /// Performs an instant FTS5 prefix search across track title, artist, and album.
+    pub fn search_tracks(&self, prefix: &str, limit: usize) -> Result<Vec<Track>, LibraryError> {
+        let fts_query = build_fts_prefix_query(prefix);
+        if fts_query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.title, t.artist, t.album, t.file_path, t.duration_ms,
+                    t.file_size_bytes, t.modified_at_ms, t.format, t.content_hash, t.added_at_ms
+             FROM tracks_fts f
+             INNER JOIN tracks t ON t.id = f.track_id
+             WHERE tracks_fts MATCH ?1
+             ORDER BY bm25(tracks_fts), LOWER(t.title) ASC
+             LIMIT ?2",
+        )?;
+
+        let rows = stmt.query_map(params![fts_query, limit as i64], row_to_track)?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            let mut track = row?;
+            track.artists = load_track_artists(&conn, &track.id)?;
+            tracks.push(track);
+        }
+        Ok(tracks)
+    }
+
+    /// Creates a new playlist (or updates metadata if the playlist ID already exists).
+    pub fn create_playlist(&self, playlist: &Playlist) -> Result<(), LibraryError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let source_json = serde_json::to_string(&playlist.source)
+            .map_err(|e| LibraryError::Core(CoreError::Serialization(e)))?;
+
+        tx.execute(
+            "INSERT INTO playlists (id, name, description, source_json, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 description = excluded.description,
+                 source_json = excluded.source_json,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                playlist.id,
+                playlist.name,
+                playlist.description,
+                source_json,
+                playlist.created_at_ms,
+                playlist.updated_at_ms
+            ],
+        )?;
+
+        for (idx, track_id) in playlist.track_ids.iter().enumerate() {
+            tx.execute(
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![playlist.id, track_id, idx as i64, playlist.created_at_ms],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Appends a track to a playlist if not already present.
+    pub fn add_track_to_playlist(
+        &self,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> Result<(), LibraryError> {
+        let conn = self.lock_conn()?;
+        let next_pos: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![playlist_id, track_id, next_pos, now_ms],
+        )?;
+        conn.execute(
+            "UPDATE playlists SET updated_at_ms = ?2 WHERE id = ?1",
+            params![playlist_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all playlists with their ordered `track_ids`.
+    pub fn list_playlists(&self) -> Result<Vec<Playlist>, LibraryError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, source_json, created_at_ms, updated_at_ms
+             FROM playlists
+             ORDER BY LOWER(name) ASC, id ASC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let source_json: String = row.get(3)?;
+            let source: PlaylistSource = serde_json::from_str(&source_json).unwrap_or_default();
+            Ok(Playlist {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                source,
+                track_ids: Vec::new(),
+                created_at_ms: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+
+        let mut playlists = Vec::new();
+        for row in rows {
+            let mut pl = row?;
+            let mut t_stmt = conn.prepare(
+                "SELECT track_id FROM playlist_tracks
+                 WHERE playlist_id = ?1
+                 ORDER BY position ASC",
+            )?;
+            let t_rows = t_stmt.query_map(params![pl.id], |r| r.get::<_, String>(0))?;
+            for tid in t_rows {
+                pl.track_ids.push(tid?);
+            }
+            playlists.push(pl);
+        }
+        Ok(playlists)
+    }
+
+    /// Records a playback/scrobble event in `play_history`.
+    pub fn record_play_event(&self, event: &PlayEvent) -> Result<(), LibraryError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO play_history
+                (id, track_id, artist, started_at_ms, listened_ms, duration_ms, completed, skipped)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                 listened_ms = excluded.listened_ms,
+                 completed = excluded.completed,
+                 skipped = excluded.skipped",
+            params![
+                event.id,
+                event.track_id,
+                event.artist,
+                event.started_at_ms,
+                event.listened_ms as i64,
+                event.duration_ms as i64,
+                i64::from(event.completed),
+                i64::from(event.skipped)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns up to `limit` most recent playback events ordered newest first.
+    pub fn list_play_events(&self, limit: usize) -> Result<Vec<PlayEvent>, LibraryError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, track_id, artist, started_at_ms, listened_ms, duration_ms, completed, skipped
+             FROM play_history
+             ORDER BY started_at_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let listened_ms: i64 = row.get(4)?;
+            let duration_ms: i64 = row.get(5)?;
+            let completed: i64 = row.get(6)?;
+            let skipped: i64 = row.get(7)?;
+            Ok(PlayEvent {
+                id: row.get(0)?,
+                track_id: row.get(1)?,
+                artist: row.get(2)?,
+                started_at_ms: row.get(3)?,
+                listened_ms: listened_ms.max(0) as u64,
+                duration_ms: duration_ms.max(0) as u64,
+                completed: completed != 0,
+                skipped: skipped != 0,
+            })
+        })?;
+
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
+    /// Adds or updates a download item in `download_queue`.
+    pub fn enqueue_download(&self, item: &DownloadItem) -> Result<(), LibraryError> {
+        let conn = self.lock_conn()?;
+        let status_json = serde_json::to_string(&item.status)
+            .map_err(|e| LibraryError::Core(CoreError::Serialization(e)))?;
+        conn.execute(
+            "INSERT INTO download_queue
+                (id, url, target_filename, status_json, attempts, progress, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                 status_json = excluded.status_json,
+                 attempts = excluded.attempts,
+                 progress = excluded.progress,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                item.id,
+                item.url,
+                item.target_filename,
+                status_json,
+                item.attempts as i64,
+                f64::from(item.progress),
+                item.created_at_ms,
+                item.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads `(file_size_bytes, modified_at_ms)` keyed by relative `file_path`
+    /// for incremental scanning.
+    pub(crate) fn load_indexed_file_stamps(
+        &self,
+    ) -> Result<HashMap<String, (u64, i64)>, LibraryError> {
+        let conn = self.lock_conn()?;
+        let mut stmt =
+            conn.prepare("SELECT file_path, file_size_bytes, modified_at_ms FROM tracks")?;
+        let rows = stmt.query_map([], |row| {
+            let path: String = row.get(0)?;
+            let size: i64 = row.get(1)?;
+            let mtime: i64 = row.get(2)?;
+            Ok((path, (size.max(0) as u64, mtime)))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    /// Upserts a batch of tracks inside a single transaction.
+    pub(crate) fn upsert_tracks_batch(&self, tracks: &[Track]) -> Result<(), LibraryError> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        for track in tracks {
+            upsert_track_tx(&tx, track)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+impl LibraryStore for LibraryDb {
+    fn upsert_track(&self, track: &Track) -> CoreResult<()> {
+        self.upsert_track(track).map_err(map_err)
+    }
+
+    fn list_tracks(&self, offset: usize, limit: usize) -> CoreResult<Vec<Track>> {
+        self.list_tracks(offset, limit).map_err(map_err)
+    }
+
+    fn search_tracks(&self, prefix: &str, limit: usize) -> CoreResult<Vec<Track>> {
+        self.search_tracks(prefix, limit).map_err(map_err)
+    }
+
+    fn create_playlist(&self, playlist: &Playlist) -> CoreResult<()> {
+        self.create_playlist(playlist).map_err(map_err)
+    }
+
+    fn add_track_to_playlist(&self, playlist_id: &str, track_id: &str) -> CoreResult<()> {
+        self.add_track_to_playlist(playlist_id, track_id)
+            .map_err(map_err)
+    }
+
+    fn list_playlists(&self) -> CoreResult<Vec<Playlist>> {
+        self.list_playlists().map_err(map_err)
+    }
+
+    fn record_play_event(&self, event: &PlayEvent) -> CoreResult<()> {
+        self.record_play_event(event).map_err(map_err)
+    }
+
+    fn list_play_events(&self, limit: usize) -> CoreResult<Vec<PlayEvent>> {
+        self.list_play_events(limit).map_err(map_err)
+    }
+
+    fn enqueue_download(&self, item: &DownloadItem) -> CoreResult<()> {
+        self.enqueue_download(item).map_err(map_err)
+    }
+}
+
+fn map_err(err: LibraryError) -> CoreError {
+    match err {
+        LibraryError::Core(c) => c,
+        other => CoreError::StorageError(other.to_string()),
+    }
+}
+
+fn upsert_track_tx(tx: &Connection, track: &Track) -> Result<(), rusqlite::Error> {
+    tx.execute(
+        "INSERT INTO tracks
+            (id, title, artist, album, file_path, duration_ms,
+             file_size_bytes, modified_at_ms, format, content_hash, added_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(file_path) DO UPDATE SET
+             title = excluded.title,
+             artist = excluded.artist,
+             album = excluded.album,
+             duration_ms = excluded.duration_ms,
+             file_size_bytes = excluded.file_size_bytes,
+             modified_at_ms = excluded.modified_at_ms,
+             format = excluded.format,
+             content_hash = excluded.content_hash",
+        params![
+            track.id,
+            track.title,
+            track.artist,
+            track.album,
+            track.file_path,
+            track.duration_ms as i64,
+            track.file_size_bytes as i64,
+            track.modified_at_ms,
+            track.format,
+            track.content_hash,
+            track.added_at_ms
+        ],
+    )?;
+
+    let effective_id: String = tx.query_row(
+        "SELECT id FROM tracks WHERE file_path = ?1",
+        params![track.file_path],
+        |r| r.get(0),
+    )?;
+
+    tx.execute(
+        "DELETE FROM track_artists WHERE track_id = ?1",
+        params![effective_id],
+    )?;
+
+    let artists = if track.artists.is_empty() {
+        split_artists(&track.artist)
+    } else {
+        track.artists.clone()
+    };
+
+    for (idx, artist_name) in artists.iter().enumerate() {
+        tx.execute(
+            "INSERT OR IGNORE INTO track_artists (track_id, artist_name, position)
+             VALUES (?1, ?2, ?3)",
+            params![effective_id, artist_name, idx as i64],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn row_to_track(row: &rusqlite::Row<'_>) -> Result<Track, rusqlite::Error> {
+    let duration_ms: i64 = row.get(5)?;
+    let file_size_bytes: i64 = row.get(6)?;
+    Ok(Track {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        artist: row.get(2)?,
+        artists: Vec::new(),
+        album: row.get(3)?,
+        file_path: row.get(4)?,
+        duration_ms: duration_ms.max(0) as u64,
+        file_size_bytes: file_size_bytes.max(0) as u64,
+        modified_at_ms: row.get(7)?,
+        format: row.get(8)?,
+        content_hash: row.get(9)?,
+        added_at_ms: row.get(10)?,
+    })
+}
+
+fn load_track_artists(conn: &Connection, track_id: &str) -> Result<Vec<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT artist_name FROM track_artists
+         WHERE track_id = ?1
+         ORDER BY position ASC",
+    )?;
+    let rows = stmt.query_map(params![track_id], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Converts raw user input into a safe FTS5 prefix query (`"tok1"* "tok2"*`).
+fn build_fts_prefix_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter_map(|tok| {
+            let cleaned: String = tok
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(format!("\"{cleaned}\"*"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}

@@ -1,0 +1,14 @@
+[package]
+name = "musictify-audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lock-free PCM ring buffer, playback queue manager, and headless-safe audio engine for Musictify."
+
+[dependencies]
+musictify-core = { workspace = true }
+ringbuf = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

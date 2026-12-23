@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/audio",
+    "crates/library",
+    "crates/downloader",
+    "crates/sync",
+    "crates/stats",
+    "crates/platform",
+    "crates/ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Serialization & errors
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+# Time & identifiers
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Async runtime & CLI
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync"] }
+clap = { version = "4", features = ["derive"] }
+
+# Storage & indexing
+rusqlite = { version = "0.32", features = ["bundled"] }
+rayon = "1"
+walkdir = "2"
+
+# Audio
+ringbuf = "0.4"
+
+# Security & URL handling
+sha2 = "0.10"
+hex = "0.4"
+url = "2"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Dev / testing
+tempfile = "3"
+
+# Internal workspace crates
+musictify-core = { path = "crates/core" }
+musictify-audio = { path = "crates/audio" }
+musictify-library = { path = "crates/library" }
+musictify-downloader = { path = "crates/downloader" }
+musictify-sync = { path = "crates/sync" }
+musictify-stats = { path = "crates/stats" }
+musictify-platform = { path = "crates/platform" }

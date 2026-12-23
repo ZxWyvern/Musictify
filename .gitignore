@@ -1,0 +1,47 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# SQLite databases, WAL/SHM sidecars, and migration backups
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.bak.*
+
+# Musictify portable backup bundles
+*.musicbak
+
+# Secrets and local environment overrides
+.env
+.env.*
+!.env.example
+*.cookies
+cookies.txt
+
+# yt-dlp sidecar binaries (never bundled in repo or installer)
+yt-dlp
+yt-dlp.exe
+yt-dlp_linux
+yt-dlp_macos
+yt-dlp_x86.exe
+yt-dlp_arm64.exe
+SHA2-256SUMS
+
+# Local test media downloads
+/downloads/
+/library_cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
