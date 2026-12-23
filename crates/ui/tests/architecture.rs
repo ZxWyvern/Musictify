@@ -464,10 +464,9 @@ fn app_settings_serialized_json_contains_no_credential_fields() {
     let populated = AppSettings {
         library_roots: vec!["D:/Music".to_string()],
         download_dir: "D:/Music/Downloads".to_string(),
-        offline_strict: true,
-        consent_accepted: false,
         setup_completed: true,
         install_dir: "C:/Users/Test/AppData/Local/Programs/Rustune".to_string(),
+        ..AppSettings::default()
     };
     let populated_json =
         serde_json::to_value(&populated).expect("populated AppSettings should serialize");
