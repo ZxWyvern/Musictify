@@ -1,7 +1,7 @@
 //! Glassmorphism design tokens, WCAG AA contrast utilities, and automatic
 //! Performance Mode monitoring (PRD §5.2 & §5.3).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use rustune_core::model::UiThemeConfig;
 
@@ -92,6 +92,273 @@ pub fn needs_dark_scrim(bg_hex: &str) -> bool {
     }
 }
 
+/// Computes the minimum dark scrim alpha in `[0.35, 0.92]` needed so white
+/// text (`#FFFFFF`) over `bg_rgb` darkened by `(0, 0, 0, alpha)` achieves
+/// at least WCAG AA contrast (`4.5:1`).
+pub fn wcag_scrim_alpha(bg_rgb: (u8, u8, u8)) -> f32 {
+    let mut step = 35u32;
+    while step <= 92 {
+        let alpha = step as f32 / 100.0;
+        let effective = composite_over_black(bg_rgb, alpha);
+        let hex = format_hex_rgb(effective);
+        if !needs_dark_scrim(&hex) {
+            return alpha;
+        }
+        step += 2;
+    }
+    0.92
+}
+
+fn composite_over_black(rgb: (u8, u8, u8), scrim_alpha: f32) -> (u8, u8, u8) {
+    let keep = (1.0 - scrim_alpha.clamp(0.0, 1.0)).max(0.0);
+    (
+        (f32::from(rgb.0) * keep).round().clamp(0.0, 255.0) as u8,
+        (f32::from(rgb.1) * keep).round().clamp(0.0, 255.0) as u8,
+        (f32::from(rgb.2) * keep).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn format_hex_rgb(rgb: (u8, u8, u8)) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2)
+}
+
+/// Extracts a representative dominant `#RRGGBB` color from raw `rgba` pixels
+/// using bounded downsampling (at most `64x64` samples).
+///
+/// Ignores mostly-transparent pixels (`alpha < 128`) and prefers vibrant
+/// colors over near-neutral grays when present, falling back to opaque
+/// luminance if the artwork is monochrome.
+pub fn extract_dominant_color_rgba(rgba: &[u8], width: u32, height: u32) -> Option<String> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let required_bytes = pixel_count.checked_mul(4)?;
+    if rgba.len() < required_bytes {
+        return None;
+    }
+
+    let step_x = (width as usize).div_ceil(64).max(1);
+    let step_y = (height as usize).div_ceil(64).max(1);
+    let w = width as usize;
+    let h = height as usize;
+
+    // 4-bit-per-channel quantized buckets: (weight_sum, r_sum, g_sum, b_sum).
+    let mut vibrant_buckets: HashMap<u16, (u64, u64, u64, u64)> = HashMap::new();
+    let mut fallback_buckets: HashMap<u16, (u64, u64, u64, u64)> = HashMap::new();
+
+    for y in (0..h).step_by(step_y) {
+        for x in (0..w).step_by(step_x) {
+            let idx = (y * w + x) * 4;
+            let r = rgba[idx];
+            let g = rgba[idx + 1];
+            let b = rgba[idx + 2];
+            let a = rgba[idx + 3];
+            if a < 128 {
+                continue;
+            }
+
+            let key = ((u16::from(r >> 4)) << 8) | ((u16::from(g >> 4)) << 4) | u16::from(b >> 4);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = u64::from(max_c - min_c);
+
+            let fb = fallback_buckets.entry(key).or_insert((0, 0, 0, 0));
+            fb.0 += 1;
+            fb.1 += u64::from(r);
+            fb.2 += u64::from(g);
+            fb.3 += u64::from(b);
+
+            if chroma >= 20 && (20..=240).contains(&max_c) {
+                let weight = 1 + chroma / 16;
+                let vb = vibrant_buckets.entry(key).or_insert((0, 0, 0, 0));
+                vb.0 += weight;
+                vb.1 += u64::from(r) * weight;
+                vb.2 += u64::from(g) * weight;
+                vb.3 += u64::from(b) * weight;
+            }
+        }
+    }
+
+    let chosen = if !vibrant_buckets.is_empty() {
+        vibrant_buckets
+    } else {
+        fallback_buckets
+    };
+
+    let (weight_sum, r_sum, g_sum, b_sum) = chosen
+        .into_iter()
+        .max_by(|(k_a, v_a), (k_b, v_b)| v_a.0.cmp(&v_b.0).then_with(|| k_b.cmp(k_a)))?
+        .1;
+
+    if weight_sum == 0 {
+        return None;
+    }
+
+    let r = (r_sum / weight_sum).min(255) as u8;
+    let g = (g_sum / weight_sum).min(255) as u8;
+    let b = (b_sum / weight_sum).min(255) as u8;
+    Some(format_hex_rgb((r, g, b)))
+}
+
+/// Decodes encoded cover-art bytes (currently PNG when `gui` feature is enabled)
+/// and extracts a dominant `#RRGGBB` color via [`extract_dominant_color_rgba`].
+#[cfg(feature = "gui")]
+pub fn extract_dominant_color_encoded(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0u8; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut buffer).ok()?;
+    let pixels = &buffer[..frame.buffer_size()];
+
+    let mut rgba = Vec::with_capacity(
+        (frame.width as usize)
+            .saturating_mul(frame.height as usize)
+            .saturating_mul(4),
+    );
+    match frame.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(pixels),
+        png::ColorType::Rgb => {
+            for pixel in pixels.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], u8::MAX]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for pixel in pixels.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &gray in pixels {
+                rgba.extend_from_slice(&[gray, gray, gray, u8::MAX]);
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+
+    extract_dominant_color_rgba(&rgba, frame.width, frame.height)
+}
+
+/// Smoothly interpolated ambient backdrop color paired with a WCAG AA
+/// contrast-safe dark scrim alpha.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AmbientBackground {
+    current_rgb: (f32, f32, f32),
+    target_rgb: (f32, f32, f32),
+    current_scrim: f32,
+    target_scrim: f32,
+}
+
+impl Default for AmbientBackground {
+    fn default() -> Self {
+        let base = (18u8, 18u8, 24u8);
+        let scrim = wcag_scrim_alpha(base);
+        let f = (f32::from(base.0), f32::from(base.1), f32::from(base.2));
+        Self {
+            current_rgb: f,
+            target_rgb: f,
+            current_scrim: scrim,
+            target_scrim: scrim,
+        }
+    }
+}
+
+impl AmbientBackground {
+    /// Creates an [`AmbientBackground`] initialized at the default dark glass base.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an [`AmbientBackground`] initialized immediately at `hex` (or default if invalid).
+    pub fn with_hex(hex: &str) -> Self {
+        let mut bg = Self::default();
+        if let Some(rgb) = parse_hex_rgb(hex) {
+            let f = (f32::from(rgb.0), f32::from(rgb.1), f32::from(rgb.2));
+            let scrim = wcag_scrim_alpha(rgb);
+            bg.current_rgb = f;
+            bg.target_rgb = f;
+            bg.current_scrim = scrim;
+            bg.target_scrim = scrim;
+        }
+        bg
+    }
+
+    /// Sets the target color from a `#RRGGBB` hex string and updates the WCAG scrim target.
+    pub fn set_target_hex(&mut self, hex: &str) -> bool {
+        if let Some(rgb) = parse_hex_rgb(hex) {
+            self.set_target_rgb(rgb);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sets the target RGB color and recomputes the WCAG AA safe scrim alpha.
+    pub fn set_target_rgb(&mut self, rgb: (u8, u8, u8)) {
+        self.target_rgb = (f32::from(rgb.0), f32::from(rgb.1), f32::from(rgb.2));
+        self.target_scrim = wcag_scrim_alpha(rgb);
+    }
+
+    /// Advances interpolation toward the target color by `factor` in `(0.0, 1.0]`.
+    /// Returns `true` if further animation steps are needed.
+    pub fn step(&mut self, factor: f32) -> bool {
+        let t = factor.clamp(0.01, 1.0);
+        self.current_rgb.0 += (self.target_rgb.0 - self.current_rgb.0) * t;
+        self.current_rgb.1 += (self.target_rgb.1 - self.current_rgb.1) * t;
+        self.current_rgb.2 += (self.target_rgb.2 - self.current_rgb.2) * t;
+        self.current_scrim += (self.target_scrim - self.current_scrim) * t;
+
+        if !self.is_animating() {
+            self.current_rgb = self.target_rgb;
+            self.current_scrim = self.target_scrim;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Returns `true` when the current color or scrim differs noticeably from target.
+    pub fn is_animating(&self) -> bool {
+        (self.target_rgb.0 - self.current_rgb.0).abs() > 0.5
+            || (self.target_rgb.1 - self.current_rgb.1).abs() > 0.5
+            || (self.target_rgb.2 - self.current_rgb.2).abs() > 0.5
+            || (self.target_scrim - self.current_scrim).abs() > 0.005
+    }
+
+    /// Returns the current un-scrimmed ambient RGB tuple.
+    pub fn current_rgb(&self) -> (u8, u8, u8) {
+        (
+            self.current_rgb.0.round().clamp(0.0, 255.0) as u8,
+            self.current_rgb.1.round().clamp(0.0, 255.0) as u8,
+            self.current_rgb.2.round().clamp(0.0, 255.0) as u8,
+        )
+    }
+
+    /// Returns the current un-scrimmed ambient color as `#RRGGBB`.
+    pub fn current_hex(&self) -> String {
+        format_hex_rgb(self.current_rgb())
+    }
+
+    /// Returns the current WCAG dark scrim alpha.
+    pub fn scrim_alpha(&self) -> f32 {
+        self.current_scrim
+    }
+
+    /// Returns the effective RGB after applying the current dark scrim.
+    pub fn effective_rgb(&self) -> (u8, u8, u8) {
+        composite_over_black(self.current_rgb(), self.current_scrim)
+    }
+
+    /// Returns the effective `#RRGGBB` color after applying the current dark scrim.
+    pub fn effective_hex(&self) -> String {
+        format_hex_rgb(self.effective_rgb())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FpsSample {
     timestamp_ms: u64,
@@ -106,6 +373,7 @@ pub struct PerformanceMonitor {
     window_ms: u64,
     samples: VecDeque<FpsSample>,
     performance_mode: bool,
+    manual_override: Option<bool>,
 }
 
 impl Default for PerformanceMonitor {
@@ -122,11 +390,13 @@ impl PerformanceMonitor {
             window_ms: window_secs.saturating_mul(1_000),
             samples: VecDeque::new(),
             performance_mode: false,
+            manual_override: None,
         }
     }
 
     /// Records a frame-rate sample at `timestamp_ms` and updates Performance
-    /// Mode if a full window of samples averages below the threshold.
+    /// Mode if a full window of samples averages below the threshold (unless
+    /// a manual override is active).
     ///
     /// Returns `true` if Performance Mode is enabled after this sample.
     pub fn record_sample(&mut self, fps: f32, timestamp_ms: u64) -> bool {
@@ -135,6 +405,11 @@ impl PerformanceMonitor {
         }
         self.samples.push_back(FpsSample { timestamp_ms, fps });
         self.prune_old(timestamp_ms);
+
+        if let Some(forced) = self.manual_override {
+            self.performance_mode = forced;
+            return self.performance_mode;
+        }
 
         if let (Some(oldest), Some(avg)) = (self.samples.front(), self.rolling_avg_internal()) {
             let elapsed = timestamp_ms.saturating_sub(oldest.timestamp_ms);
@@ -175,15 +450,28 @@ impl PerformanceMonitor {
         self.performance_mode
     }
 
-    /// Clears collected samples and resets automatic Performance Mode state.
+    /// Clears collected samples, manual override, and resets Performance Mode state.
     pub fn reset(&mut self) {
         self.samples.clear();
         self.performance_mode = false;
+        self.manual_override = None;
     }
 
-    /// Manually sets Performance Mode on or off (e.g. user toggle in Settings).
+    /// Manually sets Performance Mode on or off (e.g. user toggle in Settings),
+    /// preventing automatic FPS triggers from overriding the user's choice.
     pub fn set_manual_override(&mut self, enabled: bool) {
+        self.manual_override = Some(enabled);
         self.performance_mode = enabled;
+    }
+
+    /// Clears any manual override so automatic FPS monitoring regains control.
+    pub fn clear_manual_override(&mut self) {
+        self.manual_override = None;
+    }
+
+    /// Returns the active manual override, if any.
+    pub fn manual_override(&self) -> Option<bool> {
+        self.manual_override
     }
 }
 
@@ -245,5 +533,88 @@ mod tests {
         }
         assert!(!monitor.is_performance_mode_enabled());
         assert_eq!(monitor.rolling_average_fps(10_000), Some(60.0));
+    }
+
+    #[test]
+    fn performance_monitor_respects_manual_override() {
+        let mut monitor = PerformanceMonitor::default();
+        monitor.set_manual_override(false);
+        assert_eq!(monitor.manual_override(), Some(false));
+
+        for t in (0..=6_000).step_by(1_000) {
+            assert!(!monitor.record_sample(20.0, t));
+        }
+        assert!(!monitor.is_performance_mode_enabled());
+
+        monitor.clear_manual_override();
+        assert_eq!(monitor.manual_override(), None);
+        assert!(monitor.record_sample(20.0, 7_000));
+        assert!(monitor.is_performance_mode_enabled());
+    }
+
+    #[test]
+    fn extract_dominant_color_rgba_handles_sampling_vibrance_and_edge_cases() {
+        assert_eq!(extract_dominant_color_rgba(&[], 0, 0), None);
+        assert_eq!(extract_dominant_color_rgba(&[255, 0, 0], 1, 1), None);
+
+        // Transparent pixels are ignored.
+        let transparent = [255, 0, 0, 0, 255, 0, 0, 0];
+        assert_eq!(extract_dominant_color_rgba(&transparent, 2, 1), None);
+
+        // Large image (> 64x64) with vibrant teal majority + small white corner.
+        let w = 128u32;
+        let h = 128u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if x < 16 && y < 16 {
+                    rgba.extend_from_slice(&[245, 245, 245, 255]);
+                } else {
+                    rgba.extend_from_slice(&[32, 168, 152, 255]);
+                }
+            }
+        }
+        assert_eq!(
+            extract_dominant_color_rgba(&rgba, w, h).as_deref(),
+            Some("#20A898")
+        );
+
+        // Monochrome image falls back cleanly.
+        let gray = [96, 96, 96, 255].repeat(16);
+        assert_eq!(
+            extract_dominant_color_rgba(&gray, 4, 4).as_deref(),
+            Some("#606060")
+        );
+    }
+
+    #[test]
+    fn ambient_background_enforces_wcag_contrast_and_interpolates() {
+        let mut bg = AmbientBackground::new();
+        bg.set_target_hex("#FFFFFF");
+        while bg.step(0.5) {}
+        assert_eq!(bg.current_hex(), "#FFFFFF");
+        assert!(!needs_dark_scrim(&bg.effective_hex()));
+        let ratio = contrast_ratio(DEFAULT_TEXT_HEX, &bg.effective_hex()).unwrap();
+        assert!(
+            ratio >= MIN_CONTRAST_RATIO,
+            "expected contrast >= {MIN_CONTRAST_RATIO}, got {ratio}"
+        );
+
+        let mut yellow = AmbientBackground::with_hex("#FFD54F");
+        assert!(!needs_dark_scrim(&yellow.effective_hex()));
+        yellow.set_target_hex("#1E3A5F");
+        assert!(yellow.is_animating());
+        let first_step = yellow.current_rgb();
+        yellow.step(0.25);
+        assert_ne!(yellow.current_rgb(), first_step);
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn extract_dominant_color_encoded_decodes_bundled_png_and_rejects_invalid() {
+        assert_eq!(extract_dominant_color_encoded(b"not-a-png"), None);
+        let logo = include_bytes!("../assets/rustune-logo.png");
+        let hex = extract_dominant_color_encoded(logo).expect("bundled logo should yield color");
+        assert!(parse_hex_rgb(&hex).is_some());
     }
 }

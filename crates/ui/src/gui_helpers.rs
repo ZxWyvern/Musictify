@@ -1,10 +1,12 @@
 //! Pure formatting, time, and queue-shuffling helpers for `rustune-gui`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustune_core::normalizer::split_artists;
 use rustune_core::{PlayEvent, Track};
 use rustune_stats::{smart_shuffle, SmartShuffleConfig};
+
+use crate::theme::PerformanceMonitor;
 
 /// Returns normalized collaborator names for `track`, falling back to `split_artists`.
 pub fn track_artists_list(track: &Track) -> Vec<String> {
@@ -98,6 +100,22 @@ pub fn shuffle_queue_preserving_current(
     (result, Some(0))
 }
 
+/// Records an active frame interval into [`PerformanceMonitor`], ignoring idle
+/// redraw gaps (`> 500ms`) and sub-millisecond bursts so idle windows never
+/// trigger false-positive Performance Mode switches.
+pub fn record_frame_interval(
+    monitor: &mut PerformanceMonitor,
+    dt: Duration,
+    timestamp_ms: u64,
+) -> Option<f32> {
+    if dt < Duration::from_millis(1) || dt > Duration::from_millis(500) {
+        return None;
+    }
+    let fps = 1.0 / dt.as_secs_f32();
+    monitor.record_sample(fps, timestamp_ms);
+    Some(fps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +169,29 @@ mod tests {
         let (shuffled, idx) = shuffle_queue_preserving_current(&tracks, None, &[], 1000, 7);
         assert_eq!(shuffled.len(), 2);
         assert_eq!(idx, Some(0));
+    }
+
+    #[test]
+    fn frame_interval_helper_filters_idle_and_triggers_perf_mode() {
+        let mut monitor = PerformanceMonitor::default();
+        // Idle gap (> 500ms) is ignored.
+        assert_eq!(
+            record_frame_interval(&mut monitor, Duration::from_secs(2), 0),
+            None
+        );
+        assert!(!monitor.is_performance_mode_enabled());
+
+        // Sustained 30 FPS (33ms frames) over >= 5 seconds triggers Performance Mode.
+        for t in (0..=5_500).step_by(500) {
+            let fps = record_frame_interval(&mut monitor, Duration::from_millis(33), t)
+                .expect("active frame interval recorded");
+            assert!(fps < 45.0);
+        }
+        assert!(monitor.is_performance_mode_enabled());
+
+        // Manual override off prevents re-triggering on low FPS.
+        monitor.set_manual_override(false);
+        assert!(record_frame_interval(&mut monitor, Duration::from_millis(40), 6_000).is_some());
+        assert!(!monitor.is_performance_mode_enabled());
     }
 }
