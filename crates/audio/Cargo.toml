@@ -3,11 +3,17 @@ name = "rustune-audio"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Lock-free PCM ring buffer, playback queue manager, and headless-safe audio engine for Rustune."
+description = "Lock-free PCM ring buffer, symphonia decoder, playback queue manager, and isolated audio engine for Rustune."
+
+[features]
+default = []
+hardware-audio = ["dep:cpal"]
 
 [dependencies]
+cpal = { workspace = true, optional = true }
 rustune-core = { workspace = true }
 ringbuf = { workspace = true }
 serde = { workspace = true }
+symphonia = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

@@ -45,7 +45,7 @@ The Cargo workspace contains **8 crates** (edition `2021`, resolver `"2"`, MIT l
 
 ## 2. Rust Workspace Commands
 
-Run from the repository root (`/home/antigravity/ZxWyvern/Musictify` or your local clone):
+Run from the repository root (`ZxWyvern/Rustune` clone):
 
 ```bash
 # Formatting (must pass before PR)

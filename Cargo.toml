@@ -38,6 +38,8 @@ walkdir = "2"
 
 # Audio
 ringbuf = "0.5"
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "aac", "isomp4", "mkv", "wav", "pcm"] }
+cpal = "0.18"
 
 # Security & URL handling
 sha2 = "0.10"
