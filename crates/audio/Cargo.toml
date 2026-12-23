@@ -1,6 +1,6 @@
 [package]
 name = "rustune-audio"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "MIT"
 description = "Lock-free PCM ring buffer, symphonia decoder, playback queue manager, and isolated audio engine for Rustune."

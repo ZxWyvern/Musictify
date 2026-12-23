@@ -13,6 +13,8 @@ pub mod import_progress;
 pub mod importer;
 pub mod lyrics;
 #[cfg(feature = "gui")]
+pub mod paths;
+#[cfg(feature = "gui")]
 pub mod settings;
 #[cfg(feature = "gui")]
 pub mod style;

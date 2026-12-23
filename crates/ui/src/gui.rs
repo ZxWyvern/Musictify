@@ -31,7 +31,8 @@ use crate::icons;
 use crate::import_progress::{ImportItemProgress, ImportItemState, ImportProgressHandle};
 use crate::importer::{self, ImportReport, SidecarReport, DEFAULT_DOWNLOAD_DIR};
 use crate::lyrics::{self, FetchedLyrics, LyricsData};
-use crate::settings::{self, AppSettings, DEFAULT_SETTINGS_FILE};
+use crate::paths::AppPaths;
+use crate::settings::{self, AppSettings};
 use crate::style;
 use crate::theme::parse_hex_rgb;
 use crate::updater::{self, AppUpdateInfo};
@@ -125,6 +126,7 @@ pub enum Message {
 
 /// Root Iced application state.
 pub struct RustuneApp {
+    paths: AppPaths,
     db: LibraryDb,
     player: PlaybackThread,
     palette: Palette,
@@ -187,11 +189,11 @@ impl Default for RustuneApp {
 }
 
 impl RustuneApp {
-    /// Initializes the GUI with a persistent local SQLite library (`rustune_library.db`),
-    /// falling back to an in-memory database if disk storage is unavailable.
+    /// Initializes the GUI with a persistent SQLite library inside the OS user
+    /// data directory, automatically migrating legacy portable data if found.
     pub fn new() -> Self {
-        let (db, storage_label) = match LibraryDb::open(std::path::Path::new("rustune_library.db"))
-        {
+        let paths = AppPaths::resolve_and_migrate();
+        let (db, storage_label) = match LibraryDb::open(&paths.db_path) {
             Ok(db) => (db, "local library"),
             Err(_) => (
                 LibraryDb::open_in_memory().expect("in-memory SQLite library should initialize"),
@@ -199,8 +201,14 @@ impl RustuneApp {
             ),
         };
 
-        let app_settings = settings::load(Path::new(DEFAULT_SETTINGS_FILE));
-        let known_roots = settings::collect_roots(&app_settings);
+        let mut app_settings = settings::load(&paths.settings_path);
+        if app_settings.download_dir == DEFAULT_DOWNLOAD_DIR {
+            app_settings.download_dir = paths.downloads_dir.to_string_lossy().into_owned();
+        }
+        let mut known_roots = settings::collect_roots(&app_settings);
+        if !known_roots.contains(&paths.downloads_dir) {
+            known_roots.push(paths.downloads_dir.clone());
+        }
         if let Err(err) = db.reconcile_library_paths(&known_roots) {
             tracing::warn!(error = %err, "could not reconcile library paths");
         }
@@ -223,7 +231,7 @@ impl RustuneApp {
             "off"
         };
 
-        let mut theme_watcher = ThemeWatcher::new(DEFAULT_THEME_FILE);
+        let mut theme_watcher = ThemeWatcher::new(&paths.theme_path);
         let (palette, status_message) = match theme_watcher.poll() {
             ReloadOutcome::Updated(loaded) => (
                 *loaded,
@@ -236,12 +244,13 @@ impl RustuneApp {
             ),
         };
 
-        let yt_dlp_path = importer::find_yt_dlp();
+        let yt_dlp_path = importer::find_yt_dlp_in(&paths.bin_dir);
         let yt_dlp_version = yt_dlp_path
             .as_deref()
             .and_then(importer::get_yt_dlp_version);
 
         Self {
+            paths,
             db,
             player,
             palette,
@@ -430,7 +439,7 @@ impl RustuneApp {
         AppSettings {
             library_roots: self.library_roots.clone(),
             download_dir: if download_dir.is_empty() {
-                DEFAULT_DOWNLOAD_DIR.to_string()
+                self.paths.downloads_dir.to_string_lossy().into_owned()
             } else {
                 download_dir.to_string()
             },
@@ -440,10 +449,8 @@ impl RustuneApp {
     }
 
     fn persist_settings(&self) {
-        if let Err(err) =
-            settings::save(Path::new(DEFAULT_SETTINGS_FILE), &self.settings_snapshot())
-        {
-            tracing::warn!(error = %err, path = DEFAULT_SETTINGS_FILE, "could not persist settings");
+        if let Err(err) = settings::save(&self.paths.settings_path, &self.settings_snapshot()) {
+            tracing::warn!(error = %err, path = %self.paths.settings_path.display(), "could not persist settings");
         }
     }
 
@@ -1002,7 +1009,7 @@ impl RustuneApp {
                 }
             }
             Message::RefreshYtDlp => {
-                self.yt_dlp_path = importer::find_yt_dlp();
+                self.yt_dlp_path = importer::find_yt_dlp_in(&self.paths.bin_dir);
                 self.yt_dlp_version = self
                     .yt_dlp_path
                     .as_deref()
@@ -1036,6 +1043,7 @@ impl RustuneApp {
                 }
                 let offline_strict = self.offline_strict;
                 let consent_accepted = self.consent_accepted;
+                let bin_dir = self.paths.bin_dir.clone();
                 self.is_updating_yt_dlp = true;
                 let action = if self.yt_dlp_path.is_some() {
                     "Updating yt-dlp (SHA-256 verified)..."
@@ -1047,7 +1055,11 @@ impl RustuneApp {
                 return Task::perform(
                     async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            importer::install_or_update_yt_dlp(offline_strict, consent_accepted)
+                            importer::install_or_update_yt_dlp_in(
+                                &bin_dir,
+                                offline_strict,
+                                consent_accepted,
+                            )
                         })
                         .await;
                         match res {
@@ -1113,13 +1125,11 @@ impl RustuneApp {
                     self.url_validation_status = Some((false, format!("Rejected: {err}")));
                     return Task::none();
                 }
-                let out_dir = settings::normalize_root(Path::new(
-                    if self.import_output_dir.trim().is_empty() {
-                        DEFAULT_DOWNLOAD_DIR
-                    } else {
-                        self.import_output_dir.trim()
-                    },
-                ));
+                let out_dir = if self.import_output_dir.trim().is_empty() {
+                    self.paths.downloads_dir.clone()
+                } else {
+                    settings::normalize_root(Path::new(self.import_output_dir.trim()))
+                };
                 self.import_output_dir = out_dir.to_string_lossy().into_owned();
                 self.remember_library_root(&out_dir);
                 self.persist_settings();
@@ -1131,7 +1141,11 @@ impl RustuneApp {
                         Some(trimmed.to_string())
                     }
                 };
-                let existing_bin = self.yt_dlp_path.clone().or_else(importer::find_yt_dlp);
+                let existing_bin = self
+                    .yt_dlp_path
+                    .clone()
+                    .or_else(|| importer::find_yt_dlp_in(&self.paths.bin_dir));
+                let bin_dir = self.paths.bin_dir.clone();
                 let offline_strict = self.offline_strict;
                 let consent_accepted = self.consent_accepted;
                 let progress = ImportProgressHandle::new();
@@ -1149,7 +1163,8 @@ impl RustuneApp {
                         let res = tokio::task::spawn_blocking(move || {
                             let binary = match existing_bin {
                                 Some(path) => path,
-                                None => match importer::install_or_update_yt_dlp(
+                                None => match importer::install_or_update_yt_dlp_in(
+                                    &bin_dir,
                                     offline_strict,
                                     consent_accepted,
                                 ) {

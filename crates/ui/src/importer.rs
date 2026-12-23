@@ -100,11 +100,12 @@ fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
-/// Locates a user-installed or auto-downloaded `yt-dlp` executable without a shell.
-pub fn find_yt_dlp() -> Option<PathBuf> {
+/// Locates a user-installed or auto-downloaded `yt-dlp` executable without a shell,
+/// checking `bin_dir` before `PATH`.
+pub fn find_yt_dlp_in(bin_dir: &Path) -> Option<PathBuf> {
     let exe_name = platform_asset_name();
 
-    let local_candidate = Path::new(LOCAL_BIN_DIR).join(exe_name);
+    let local_candidate = bin_dir.join(exe_name);
     if local_candidate.is_file() {
         return Some(local_candidate);
     }
@@ -117,6 +118,11 @@ pub fn find_yt_dlp() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Locates a user-installed or auto-downloaded `yt-dlp` executable without a shell.
+pub fn find_yt_dlp() -> Option<PathBuf> {
+    find_yt_dlp_in(Path::new(LOCAL_BIN_DIR))
 }
 
 /// Reads the installed `yt-dlp` version string (`yt-dlp --version`).
@@ -165,12 +171,13 @@ fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Downloads, verifies against `SHA2-256SUMS`, and installs (or updates)
-/// `yt-dlp` inside [`LOCAL_BIN_DIR`] using [`SidecarManager`].
-pub fn install_or_update_yt_dlp(
+/// `yt-dlp` inside `bin_dir` using [`SidecarManager`].
+pub fn install_or_update_yt_dlp_in(
+    bin_dir: &Path,
     offline_strict: bool,
     consent_accepted: bool,
 ) -> Result<SidecarReport, String> {
-    let manager = SidecarManager::new(LOCAL_BIN_DIR, offline_strict, consent_accepted);
+    let manager = SidecarManager::new(bin_dir, offline_strict, consent_accepted);
     let was_update = manager.binary_path().is_file();
 
     let sums_url = manager
@@ -199,6 +206,15 @@ pub fn install_or_update_yt_dlp(
         version,
         was_update,
     })
+}
+
+/// Downloads, verifies against `SHA2-256SUMS`, and installs (or updates)
+/// `yt-dlp` inside [`LOCAL_BIN_DIR`] using [`SidecarManager`].
+pub fn install_or_update_yt_dlp(
+    offline_strict: bool,
+    consent_accepted: bool,
+) -> Result<SidecarReport, String> {
+    install_or_update_yt_dlp_in(Path::new(LOCAL_BIN_DIR), offline_strict, consent_accepted)
 }
 
 /// Builds the safe argv list for `yt-dlp` (always includes `--` before URL).
