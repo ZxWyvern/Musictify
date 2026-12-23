@@ -12,14 +12,14 @@ Rustune separates pure-Rust core logic from UI and pragmatic external integratio
 
 ```mermaid
 flowchart TD
-    UI["rustune-ui\n(desktop shell / CLI MVP)"]
+    UI["rustune-ui\n(Windows-first GUI / portable CLI)"]
     CORE["rustune-core\n(models, traits, errors, config)"]
     AUDIO["rustune-audio\n(ringbuf, queue, engine, NO tokio)"]
     LIB["rustune-library\n(rusqlite WAL + FTS5, scanner, normalizer)"]
     DL["rustune-downloader\n(yt-dlp sidecar, URL validator, queue)"]
-    SYNC["rustune-sync\n(YT Music cookie auth, sync)"]
+    SYNC["rustune-sync\n(experimental YT Music cookie auth, sync)"]
     STATS["rustune-stats\n(play history, charts, Smart Shuffle)"]
-    PLAT["rustune-platform\n(SMTC/MPRIS, tray, OS keyring)"]
+    PLAT["rustune-platform\n(OS keyring, NoopMediaController/TrayState)"]
 
     UI --> CORE
     UI --> AUDIO
@@ -55,14 +55,14 @@ To meet the **zero audio stutter (`0`)** invariant even while downloading 3 trac
 
 ```mermaid
 flowchart LR
-    subgraph UI_T["UI Thread (Iced / wgpu)"]
-        UI["Render Shell & Controls\n(60 FPS target, Mica/Acrylic)"]
+    subgraph UI_T["UI Thread (Iced / wgpu — Windows-first)"]
+        UI["Render Shell & Controls\n(translucent glass surfaces; Mica/Acrylic planned)"]
     end
 
     subgraph AUDIO_T["Real-Time Audio Thread (NO tokio)"]
-        DEC["symphonia Decoder\n(Opus/MP3/FLAC/M4A/Ogg)"]
+        DEC["symphonia Decoder\n(Opus/MP3/FLAC/M4A/Ogg/WAV)"]
         RB["Lock-Free SPSC Ring Buffer\n(ringbuf HeapRb<f32>)"]
-        OUT["cpal Callback / Headless Sink"]
+        OUT["cpal Callback / Headless Paced Sink"]
         DEC --> RB --> OUT
     end
 
@@ -83,9 +83,9 @@ flowchart LR
     BG_T -- "Upsert metadata" --> DB
 ```
 
-- **Communication with audio:** A lightweight command channel (`Play`, `Pause`, `SeekMs`, `SetVolume`, `Stop`) and a lock-free single-producer single-consumer (SPSC) PCM ring buffer with zero-allocation underrun tracking.
+- **Communication with audio:** A lightweight command channel (`PlaybackCommand`: `Play`, `Pause`, `Resume`, `SeekMs`, `SetVolume`, `Stop`) and a lock-free single-producer single-consumer (SPSC) PCM ring buffer with zero-allocation underrun tracking (`PcmRingMetrics::underruns()`). When compiled without `hardware-audio` (e.g., headless Linux CI), `PlaybackThread` runs a paced sink so position tracking, seeking, and underrun telemetry remain testable.
 - **No blocking in audio:** File I/O on the hot callback, SQLite queries, network sockets, and `tokio` locks are strictly forbidden on the audio thread.
-- **Background workers:** Folder scanning (`rayon` + `lofty`) and dominant color extraction (`64x64` thumbnails) run at low priority and never preempt playback.
+- **Background workers:** Folder scanning (`rayon` + `lofty`) runs outside the UI and audio threads. (`64x64` cover-art dominant color extraction is planned; current GUI tinting uses theme sleeve palettes.)
 
 ---
 
@@ -100,17 +100,17 @@ PRAGMA cache_size = -16000; -- 16 MB page cache
 PRAGMA foreign_keys = ON;
 ```
 
-### Core Tables
+### Core Tables & Migrations (v1–v4)
 
-- **`tracks`**: `id`, `yt_video_id` (UNIQUE nullable for local files), `title`, `artist_raw`, `album`, `genre`, `duration_ms`, `file_path` (relative), `cover_path` (relative), `dominant_color_hex`, `added_at`
+- **`tracks`**: `id`, `yt_video_id` (UNIQUE partial index added in migration v4 `0004_add_yt_video_id.sql` for `F-14` deduplication), `title`, `artist_raw`, `album`, `genre` (migration v2), `duration_ms`, `file_path` (relative), `cover_path` (relative), `dominant_color_hex`, `added_at`
 - **`track_artists`**: `track_id`, `artist_name` (many-to-many for collaborations split by normalizer)
 - **`playlists`**: `id`, `name`, `description`, `cover_path`, `source_type` (`custom` | `yt_sync` | `auto`), `yt_playlist_id`, `last_synced_at`
 - **`playlist_tracks`**: `playlist_id`, `track_id`, `position`, `added_at`
 - **`play_history`**: `id`, `track_id`, `played_at`, `listened_ms`, `completed`, `skipped`
 - **`track_lyrics`**: `track_id`, `synced_lrc`, `plain_lyrics`, `source`, `fetched_at_ms` (offline-first lyrics cache, migration v3)
 - **`download_queue`**: `id`, `yt_url`, `yt_video_id`, `target_playlist_id`, `status`, `progress_pct`, `retry_count`
-- **`schema_meta`**: `version`, `applied_at`
-- **`tracks_fts`**: FTS5 virtual table indexing `title`, `artist`, `album`, and `genre` for `< 20 ms` target (`< 50 ms` pass) prefix search across 15,000+ tracks.
+- **`schema_meta`**: `key`, `value` (`schema_version`)
+- **`tracks_fts`**: FTS5 virtual table indexing `title`, `artist`, `album`, and `genre` for `< 20 ms` target (`< 50 ms` pass) prefix search across 15,000+ tracks (target unbenchmarked on 15k hardware fixture yet; see [`docs/benchmarks.md`](benchmarks.md)).
 
 ### Required Indexes & Pagination
 
@@ -128,14 +128,16 @@ PRAGMA foreign_keys = ON;
 
 ---
 
-## 4. Security Boundaries
+## 4. Security Boundaries & Platform Parity
 
-- **External process execution:** `yt-dlp`, `curl`, `tar`, and OS shortcut/registry tools are invoked via `Command` with separate `.arg(...)` arguments — never `sh -c` or `cmd /C`.
-- **Verified self-update:** In-app updates download official GitHub Release archives over HTTPS (`--proto =https`) and verify against `SHA256SUMS.txt` before replacing binaries (with `.bak` rollback).
+- **External process execution:** `yt-dlp`, `curl`, `tar`, and OS shortcut/registry tools are invoked via `Command` with separate `.arg(...)` arguments — never `sh -c` or `cmd /C`. `yt-dlp` enforces `kill_on_drop(true)` and a 300-second default timeout (`DEFAULT_YTDLP_TIMEOUT`).
+- **Fail-closed download config:** `QueueConfig::default()` starts with `offline_strict: true` and `consent_accepted: false`.
+- **Verified self-update & release provenance:** In-app updates download official GitHub Release archives over HTTPS (`--proto =https`) and verify against `SHA256SUMS.txt` before replacing binaries (with `.bak` rollback). Tagged releases also publish GitHub artifact build provenance attestations (`actions/attest-build-provenance@v2`).
 - **URL allowlist:** Only `https://` URLs targeting official YouTube / YouTube Music hosts pass downloader validation; release links are restricted to `https://github.com/ZxWyvern/Rustune/releases/`.
 - **Physical filenames:** Use `yt_video_id` or content hash, never raw track titles; title sanitizers strip `..`, `/`, `\`, control characters, and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
-- **Credentials:** OS Keyring only (`keyring` crate). Cookies are scoped strictly to `music.youtube.com` and `.youtube.com`. No plaintext fallback is permitted.
+- **Credentials:** OS Keyring only (`SystemKeyringStore` via `keyring` v3: `windows-native` Credential Manager, `linux-native` kernel `keyutils`, `apple-native` Keychain). Cookies are scoped strictly to `music.youtube.com` and `.youtube.com` and fail closed with `CoreError::KeyringUnavailable` — no plaintext file fallback is permitted. (Experimental sync stages cookies to a short-lived temp file only for `yt-dlp --cookies` and removes it immediately after.)
 - **Offline Strict mode:** Disables all outbound network activity across `downloader`, `sync`, `lyrics` (`LRCLIB`), `updater`, and optional enrichment.
+- **Platform parity:** Windows x64 is the primary Desktop GUI + CLI target. Linux x64 builds and tests cleanly in CI and ships the headless `rustune` CLI archive; `rustune-platform` currently exposes `NoopMediaController` and `TrayState` while OS-native SMTC/MPRIS, system tray icon, `window-vibrancy` Mica/Acrylic, and Linux GUI packaging remain Future / Deferred.
 
 ---
 
@@ -143,6 +145,6 @@ PRAGMA foreign_keys = ON;
 
 - **Relative paths only:** `tracks.file_path` and `tracks.cover_path` store paths relative to the user's configured **Root Music Folder** (e.g. `tracks/abc123.opus`).
 - **Seamless relocation:** Moving a library to another drive or PC only requires updating the Root Music Folder setting. All playlists, Smart Shuffle weights, and listening history stay intact with zero rescanning or re-downloading.
-- **`.musicbak` backup bundle:** Packages `library.db` and non-secret configuration without copying bulky audio files. Credentials are **never** included.
-- **Open playlist exchange:** Playlists can be exported and imported as `.m3u8` and `.json`.
-- **Schema validation on import:** Importing a `.musicbak` bundle verifies `schema_meta.version` and safely migrates if needed.
+- **`.musicbak` backup bundle:** Packages `library.db` (via `VACUUM INTO` WAL snapshot) and non-secret `config.json` without copying bulky audio files. Credentials are **never** included (`contains_credentials == false` enforced).
+- **Open playlist exchange:** Playlists can be exported and imported as `.m3u8` (CLI + GUI) and `.json`.
+- **Hardened schema & path validation on import:** Importing a `.musicbak` bundle rejects `..`, path separators, unexpected filenames, and symlinks, validates the restored DB and pending migrations in an isolated staging file before replacing the target DB, and checks `schema_meta`.

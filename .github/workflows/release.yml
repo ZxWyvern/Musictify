@@ -11,11 +11,11 @@ env:
   RUST_BACKTRACE: 1
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
-    name: Build Windows x64 Portable
+    name: Build Windows x64 Desktop GUI & CLI (Portable)
     runs-on: windows-latest
 
     steps:
@@ -60,7 +60,7 @@ jobs:
             dist/windows-sha256.txt
 
   build-linux:
-    name: Build Linux x64 CLI
+    name: Build Linux x64 CLI (Headless)
     runs-on: ubuntu-latest
 
     steps:
@@ -107,6 +107,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Download all release artifacts
@@ -122,6 +126,14 @@ jobs:
           cat artifacts/windows-sha256.txt artifacts/linux-sha256.txt > artifacts/SHA256SUMS.txt
           cat artifacts/SHA256SUMS.txt
 
+      - name: Attest release artifact build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/rustune-*-windows-x64-portable.zip
+            artifacts/rustune-*-linux-x64.tar.gz
+            artifacts/SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -129,8 +141,12 @@ jobs:
           body: |
             ## Rustune ${{ github.ref_name }}
 
-            ### Windows SmartScreen Note
-            Unsigned pre-release / portable Windows builds may trigger a **Windows Defender SmartScreen** warning. Always verify downloaded archives against `SHA256SUMS.txt` before running:
+            ### Release Artifacts
+            - **Windows x64 Desktop GUI + CLI (Primary Target):** `rustune-${{ github.ref_name }}-windows-x64-portable.zip` (includes `rustune-gui.exe` and `rustune.exe`)
+            - **Linux x64 CLI Only (Headless):** `rustune-${{ github.ref_name }}-linux-x64.tar.gz` (includes `rustune` CLI only; Linux desktop GUI is not yet packaged)
+
+            ### Verification (Checksums & Provenance Attestation)
+            Unsigned pre-release / portable Windows builds may trigger a **Windows Defender SmartScreen** warning. Always verify downloaded archives against `SHA256SUMS.txt` and GitHub build provenance before running:
 
             ```powershell
             Get-FileHash .\rustune-${{ github.ref_name }}-windows-x64-portable.zip -Algorithm SHA256
@@ -139,6 +155,12 @@ jobs:
             On Linux/macOS:
             ```bash
             sha256sum -c SHA256SUMS.txt
+            ```
+
+            Verify build provenance attestation with GitHub CLI:
+            ```bash
+            gh attestation verify rustune-${{ github.ref_name }}-windows-x64-portable.zip --repo ZxWyvern/Rustune
+            gh attestation verify rustune-${{ github.ref_name }}-linux-x64.tar.gz --repo ZxWyvern/Rustune
             ```
 
             ### Note on `yt-dlp`

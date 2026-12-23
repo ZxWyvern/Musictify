@@ -4,6 +4,15 @@ Tracking log for PRD §8 performance KPIs and memory budgets. Update this file b
 
 > **Important:** RAM measurements MUST sum **all processes**, including any active `yt-dlp` sidecar child process.
 
+### Current Verification Status
+
+| Check | Status | Details |
+| --- | --- | --- |
+| **In-app audio underrun telemetry** | **Implemented** | `PcmRingMetrics::underruns()` tracks lock-free ring buffer underruns in real time and surfaces `snap.underruns` on the GUI *Listening* page. |
+| **Headless audio CI tests** | **Implemented in CI** | `rustune-audio` tests run on `windows-latest` and `ubuntu-latest` using a paced drain consumer (without `hardware-audio`). |
+| **15,000-track `criterion` benchmarks** | **Pending** | Automated FTS5 search and scanner benchmarks on a synthetic 15k-track DB are not yet wired into CI. |
+| **8-hour hardware soak & RAM audit** | **Pending** | End-to-end Windows 11 reference machine runs (cold start, 5k-row scroll FPS, 8h playback stability, `<= 250 MB` active RAM with 3 parallel downloads) have not been executed yet. |
+
 ---
 
 ## 1. Targets vs Pass Thresholds (15,000-Track Library)

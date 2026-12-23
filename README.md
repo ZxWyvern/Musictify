@@ -4,26 +4,45 @@ An **offline-first**, Spotify-style desktop music player with **glassmorphism** 
 
 Play, organize, search, and analyze your local music collection completely offline with zero telemetry and zero audio stutter. When online, optionally import and archive playlists from YouTube Music via a user-consented, SHA-256-verified `yt-dlp` sidecar.
 
-> **Repository:** <https://github.com/ZxWyvern/Rustune> · **Version:** `v0.1.7` · **Target Platform:** Windows 11 (Linux CLI available now; full Linux desktop port follows after `v1.0`) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
+> **Repository:** <https://github.com/ZxWyvern/Rustune> · **Crate Version:** `0.1.7` (preparing [`v0.2.0`](CHANGELOG.md#020---unreleased)) · **Primary Target:** Windows 11 x64 (`rustune-gui` + `rustune` CLI) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
 
 ---
 
-## What Works Right Now (`v0.1.7`)
+## Platform Parity & Feature Maturity
 
-- **Liquid-glass GUI (`iced 0.14`)** — Frameless window with a custom title bar, translucent borderless panels, SVG icons, and a three-region layout: Your Library, main stage, and a toggleable Queue, plus a floating player bar. Run with `rustune-gui`.
+Rustune is **Windows-first** for the desktop GUI while keeping the workspace core portable and tested on Linux CI.
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| **Windows 11 x64 Desktop GUI (`rustune-gui`)** | **Windows-first (Implemented)** | `iced 0.14` shell, `cpal 0.18` hardware audio, user-scoped install wizard (`%LOCALAPPDATA%\Programs\Rustune`), Add/Remove Programs uninstaller, `%APPDATA%\Rustune` persistence, in-app self-updater, and portable ZIP releases. |
+| **Linux x64 (`rustune` CLI + Keyring)** | **Implemented (CLI only)** | Packaged in release tarballs as the `rustune` CLI (`rustune-<tag>-linux-x64.tar.gz`). Workspace lint/tests pass on `ubuntu-latest` CI; keyring uses `linux-native` kernel `keyutils` (no D-Bus daemon needed). Full Linux GUI packaging is **Future / Deferred**. |
+| **macOS** | **Experimental / Unverified** | `apple-native` keyring feature and macOS data/install path helpers are present in source, but macOS is not tested in CI and no release binaries ship yet. |
+| **OS Keyring (`SystemKeyringStore`)** | **Implemented (Fail-closed)** | Uses `keyring` v3 (`windows-native`, `linux-native` kernel `keyutils`, `apple-native`). Refuses plaintext file fallback with `CoreError::KeyringUnavailable`. |
+| **YT Music Cookie Auth & Sync (`rustune-sync`)** | **Experimental** | Scoped to `music.youtube.com` / `.youtube.com` cookies in the OS Keyring; uses unofficial YT Music endpoints via `yt-dlp` and may break if upstream changes. |
+| **Audio Telemetry vs 8h Hardware Benchmark** | **Telemetry Implemented / Benchmark Pending** | Real-time lock-free ring buffer underrun counter (`snap.underruns`) is wired in `rustune-audio` and displayed in the *Listening* view. Full 8-hour hardware soak and 15,000-track reference KPI/RAM audits in [`docs/benchmarks.md`](docs/benchmarks.md) are **Pending**. |
+| **Glassmorphism, Blur & Performance Mode** | **Partial (GUI Surfaces)** | Translucent `iced 0.14` surfaces, palette-based ambient sleeve tinting, and a manual Performance Mode toggle are **Implemented**. OS compositor Mica/Acrylic (`window-vibrancy`), `64x64` cover-art color extraction, and automatic `< 45 FPS` fallback are **Future / Deferred**. |
+| **Media Keys, SMTC/MPRIS & System Tray** | **Partial (Focused Keys)** | Focused-window keyboard media keys (`MediaPlayPause`, `MediaTrackNext`, `MediaTrackPrevious`) work in `rustune-gui`. `rustune-platform` defines `NoopMediaController` + `TrayState`; native OS SMTC/MPRIS and system tray icons are **Future / Deferred**. |
+| **Gapless Playback & ReplayGain** | **Future / Deferred** | `F-02` (Gapless playback) and `F-09` (ReplayGain normalization) are planned for Phase 5 / post-`v0.2.0`. |
+
+---
+
+## What Works Right Now
+
+- **Liquid-glass GUI (`iced 0.14`, Windows-first)** — Frameless window with a custom title bar, translucent borderless panels, palette-based ambient sleeve tinting, manual Performance Mode toggle, SVG icons, and a three-region layout: Your Library (with Artist & Genre drill-down), main stage, and a toggleable Queue, plus a floating player bar. Run with `rustune-gui`.
 - **Theme hot reload** — Toggle *Hot reload* in the top bar to create `rustune_theme.json`. Colors, glass opacity, and corner radii update live on save. Invalid edits are reported and the last valid theme stays active.
-- **Hi-Fi audio path (`symphonia 0.6` + `cpal 0.18`)** — Lock-free ring buffer, dedicated `PlaybackThread`, 4-point Hermite resampling when the track rate differs from the output device (bit-matched passthrough otherwise), per-sample smoothed perceptual volume, click-free pause, instant flush on seek, and underrun telemetry on the *Listening* page. `rustune-audio` has zero `tokio` dependency.
-- **Queue and playback** — Live seek bar, auto-advance with Off/All/One repeat, drag-and-drop queue reordering, and smart shuffle.
-- **Playlists** — Create, rename, delete, open to see the tracks, play a whole playlist or a single track, and remove tracks. Deleting a track from Search removes it from the library, every playlist, and play history. Audio files on disk are never deleted. Destructive actions need a second confirm click.
-- **Rich local metadata (`lofty 0.26`)** — Parallel folder scanning with normalized tags including `genre`, plus fallback to `yt-dlp` `.info.json` sidecar metadata. Supports `mp3`, `flac`, `opus`, `m4a`, and `ogg`; legacy `.webm` tracks are ignored because the native decoder has no Opus support.
-- **SQLite WAL + FTS5 library (migrations v1-v3)** — Fast prefix search across tracks, artists, and albums with safe, versioned schema migrations, plus local `track_lyrics` caching.
+- **Hi-Fi audio path (`symphonia 0.6` + `cpal 0.18`)** — Lock-free SPSC ring buffer (`ringbuf`), dedicated `PlaybackThread`, 4-point Hermite resampling when the track rate differs from the output device (bit-matched passthrough otherwise), per-sample smoothed perceptual volume, click-free pause, instant flush on seek, and live underrun telemetry on the *Listening* page. `rustune-audio` has zero `tokio` dependency.
+- **Queue and playback** — Live seek bar, auto-advance with Off/All/One repeat, drag-and-drop queue reordering, focused-window keyboard media keys, and Smart Shuffle (artist separation + 24h recency + `< 30s` skip penalty).
+- **Playlists & curation** — Create, rename, delete, open to see tracks, play a whole playlist or single track, remove tracks, browse by **Artist** or **Genre**, and edit tags in bulk (**Bulk Tag Editor**). Deleting a track from Search removes it from the library, playlists, and play history without deleting audio files on disk. Destructive actions require a second confirm click.
+- **Rich local metadata (`lofty 0.26`)** — Parallel folder scanning (`rayon`) with normalized tags including `genre`, tag writing, and fallback to `yt-dlp` `.info.json` sidecar metadata. Supports `mp3`, `flac`, `opus`, `m4a`, `ogg`, and `wav`; legacy `.webm` tracks are ignored.
+- **SQLite WAL + FTS5 library (migrations v1–v4)** — Fast prefix search across tracks, artists, and albums with transactional backup/restore migrations, `track_lyrics` caching (v3), `yt_video_id` deduplication index (v4), and persistent `download_queue` CRUD.
 - **Dynamic synced lyrics (LRCLIB + local `.lrc`)** — Automatically fetches timestamped lyrics when Online and caches them to SQLite for offline playback, with active-line highlighting, auto-scroll, and click-to-seek.
-- **Global app update & SHA-256 self-updater** — Checks GitHub Releases when Online, warns on older versions, and downloads + verifies (`SHA256SUMS.txt`) + applies updates in-app.
-- **First-run install wizard & uninstaller** — Installs to your user directory (`%LOCALAPPDATA%\Programs\Rustune` on Windows) with Start Menu/Desktop shortcuts and Windows Add/Remove Programs (`--uninstall` / `rustune uninstall`), keeping user data in `%APPDATA%\Rustune` safe by default.
-- **Persistent app data & auto-migration** — Library DB, settings, themes, `yt-dlp` binary, and default `downloads/` live in your OS user data directory (`%APPDATA%\Rustune` on Windows), with automatic first-run migration from older portable folders so updates keep all your music and settings.
-- **YouTube import via verified `yt-dlp` sidecar** — Paste a track or playlist URL on the Downloads page. Rustune can download `yt-dlp` from official GitHub Releases, verify it against `SHA2-256SUMS`, keep a `.bak` for rollback, and update it later. Audio is saved as native AAC/`m4a` by video ID (sources without a decodable AAC track fail with a clear error instead of silently falling back to `.webm`), and titles, artists, and durations are read from `yt-dlp` metadata. The Downloads page shows per-song progress with title, status, progress bar, bytes, speed/ETA, and per-item errors. Needs explicit consent and Offline Strict turned off. No `ffmpeg` required. GUI preferences (library roots, download folder, consent, Offline Strict) persist in `rustune_settings.json`.
-- **Portable playlists & backups** — Export/import `.m3u8` playlists and full `.musicbak` library backup/restore bundles (CLI).
-- **Listening analytics & smart shuffle** — Local play history, time summaries, top charts, **Listening Clock** (24h UTC activity histogram), **Daily Streak**, and artist-separated Smart Shuffle.
+- **Global app update & SHA-256 self-updater** — Checks GitHub Releases when Online, warns on older versions, and downloads + verifies (`SHA256SUMS.txt`) + applies updates in-app with `.bak` rollback.
+- **First-run install wizard & uninstaller (Windows-first)** — Installs to your user directory (`%LOCALAPPDATA%\Programs\Rustune` on Windows) with Start Menu/Desktop shortcuts and Windows Add/Remove Programs (`--uninstall` / `rustune uninstall`), keeping user data in `%APPDATA%\Rustune` safe by default.
+- **Persistent app data & auto-migration** — Library DB, settings, themes, `yt-dlp` binary, and default `downloads/` live in your OS user data directory (`%APPDATA%\Rustune` on Windows, `$XDG_DATA_HOME/rustune` on Linux), with automatic first-run migration from older portable folders.
+- **YouTube import via verified `yt-dlp` sidecar** — Paste a track or playlist URL on the Downloads page. Rustune downloads `yt-dlp` from official GitHub Releases, verifies it against `SHA2-256SUMS`, keeps a `.bak` for rollback, enforces a 300s per-invocation timeout, deduplicates by `yt_video_id`, adds jitter for playlists > 50 tracks, and tags audio with `lofty`. Requires explicit consent and Offline Strict turned off (both fail-closed by default in `QueueConfig::default()`). No `ffmpeg` required.
+- **Experimental YT Music cookie auth & sync** — Optionally store `music.youtube.com` / `.youtube.com` session cookies strictly in the OS Keyring (`SystemKeyringStore`, zero plaintext fallback) to sync private/authenticated playlists.
+- **Portable playlists & hardened backups** — Export/import `.m3u8` playlists and `.musicbak` library backup/restore bundles from both CLI and GUI (with manifest path/symlink validation, `VACUUM INTO` WAL snapshots, and atomic staging restore).
+- **Listening analytics** — Local play history, time summaries, Top Artists & Top Tracks charts, **Listening Clock** (24h UTC activity histogram), and **Current / Longest Daily Streak**.
 - **Developer & Agent Skills** — 7 specialized guides bundled in [`.agents/skills/`](.agents/skills/) (`rustune-master`, `rust-best-practices`, `implement-and-optimize-realtime-audio`, `frontend-design`, `systematic-debugging`, `brainstorming`, `caveman`).
 
 ---
@@ -38,7 +57,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Launch the liquid-glass GUI with hardware audio
+# Launch the liquid-glass GUI with hardware audio (Windows-first)
 cargo run -p rustune-ui --features "gui,hardware-audio" --bin rustune-gui
 ```
 
@@ -49,9 +68,11 @@ cargo run -p rustune-ui --features "gui,hardware-audio" --bin rustune-gui
 3. Click **Install yt-dlp** (or just import and it installs on first use). The binary is verified against the official `SHA2-256SUMS` and stored in `rustune_bin/`, which is git-ignored.
 4. Paste a YouTube or YouTube Music link. Standard share URLs with `&` query parameters are accepted (for example `watch?v=...&list=...`); links with a video ID are imported as that single track, while `/playlist?list=...` links import the whole playlist. Only `https://` YouTube hostnames are allowed, and `yt-dlp` is always launched with argv (never a shell).
 
-Downloads go to `downloads/` and are indexed automatically.
+Downloads go to `downloads/` inside your Rustune data directory and are indexed automatically.
 
 ### CLI Commands (`rustune`)
+
+Available on both Windows (`rustune.exe`) and Linux (`rustune`):
 
 ```bash
 # Runtime diagnostics, glassmorphism/WCAG defaults & security guardrails
@@ -97,18 +118,18 @@ Rustune is organized as an **8-crate Cargo workspace** keeping the core portable
 | --- | --- |
 | `rustune-core` | Domain models, shared traits, configuration, error types |
 | `rustune-audio` | `symphonia 0.6` decoder, optional `cpal 0.18` `PlaybackThread`, lock-free `ringbuf`, queue (**no `tokio`**) |
-| `rustune-library` | SQLite (`rusqlite` + WAL + FTS5, migrations v1–v3), `lofty 0.26` scanner, `.m3u8` & `.musicbak` |
-| `rustune-downloader` | `yt-dlp` `SidecarManager`, strict URL validator, filename sanitizer, 3-parallel persistent queue |
-| `rustune-sync` | Experimental YT Music cookie auth & incremental playlist sync |
+| `rustune-library` | SQLite (`rusqlite` + WAL + FTS5, migrations v1–v4), `lofty 0.26` scanner & tag writer, `.m3u8` & `.musicbak` |
+| `rustune-downloader` | `yt-dlp` `SidecarManager` (300s timeout), strict URL validator, filename sanitizer, 3-parallel fail-closed queue |
+| `rustune-sync` | Experimental YT Music cookie auth & domain-scoped session facade |
 | `rustune-stats` | Play history, time summaries, top charts, Listening Clock & Streak, Smart Shuffle |
-| `rustune-platform` | OS media keys (SMTC/MPRIS), tray, OS Keyring (zero plaintext fallback) |
+| `rustune-platform` | OS Keyring (`windows-native`, `linux-native` kernel `keyutils`, `apple-native`; zero plaintext fallback), `NoopMediaController` & `TrayState` |
 | `rustune-ui` | `rustune` CLI binary, `rustune-gui` (`iced 0.14`) desktop app, synced lyrics, self-updater, install wizard |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`CONTEXT.md`](CONTEXT.md) for diagrams and enforced invariants.
 
 ---
 
-## Legal Disclaimer
+## Legal Disclaimer & Release Verification
 
 Downloading content from YouTube may violate YouTube's Terms of Service and applicable copyright laws in some jurisdictions.
 
@@ -118,18 +139,24 @@ Downloading content from YouTube may violate YouTube's Terms of Service and appl
 - **Offline Strict mode** disables all outbound network access.
 - Users are solely responsible for complying with laws and terms of service in their jurisdiction.
 
-### Windows SmartScreen Note
+### Release Integrity & Windows SmartScreen Note
 
-Pre-release / unsigned Windows builds may trigger a **Windows Defender SmartScreen** warning. Always verify release artifacts against the published `SHA256SUMS.txt` checksum file before running. Code signing will be considered once the project stabilizes.
+Pre-release / unsigned Windows builds may trigger a **Windows Defender SmartScreen** warning. Release artifacts are differentiated by target (**Windows x64 Desktop GUI + CLI** `.zip` vs **Linux x64 CLI-only** `.tar.gz`), and every release includes both `SHA256SUMS.txt` and GitHub artifact build provenance attestations (`actions/attest-build-provenance@v2`). Verify before running:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+gh attestation verify <archive-file> --repo ZxWyvern/Rustune
+```
 
 ---
 
 ## Documentation
 
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history & `v0.2.0` unreleased notes
 - [`CONTEXT.md`](CONTEXT.md) — Concise project context & invariants
 - [`docs/prd/PRD_v2.1.md`](docs/prd/PRD_v2.1.md) — Full Product Requirements Document
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Workspace, threads, SQLite, portability
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Phase 0–5 roadmap & feature matrix (`F-01`–`F-28`)
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Phase 0–5 roadmap, platform parity & feature matrix (`F-01`–`F-28`)
 - [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — Branching, CI gates, releases, triage
 - [`docs/benchmarks.md`](docs/benchmarks.md) — KPI & RAM tracking template
 - [`docs/adr/`](docs/adr/) — Architecture Decision Records
