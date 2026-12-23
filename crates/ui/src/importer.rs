@@ -90,14 +90,18 @@ pub fn is_playlist_url(raw_url: &str) -> bool {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Creates a child command without opening a console window on Windows.
+#[cfg(windows)]
 fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+/// Creates a child command without opening a console window on Windows.
+#[cfg(not(windows))]
+fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    Command::new(program)
 }
 
 /// Locates a user-installed or auto-downloaded `yt-dlp` executable without a shell,

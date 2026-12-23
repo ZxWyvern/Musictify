@@ -184,14 +184,17 @@ pub fn load_sidecar_lrc(audio_path: &Path) -> Option<FetchedLyrics> {
     })
 }
 
+#[cfg(windows)]
 fn quiet_command(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[cfg(not(windows))]
+fn quiet_command(program: &str) -> Command {
+    Command::new(program)
 }
 
 /// Fetches synced/plain lyrics from LRCLIB over HTTPS (`curl` via argv).

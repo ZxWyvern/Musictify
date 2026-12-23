@@ -108,14 +108,17 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn quiet_command(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[cfg(not(windows))]
+fn quiet_command(program: &str) -> Command {
+    Command::new(program)
 }
 
 /// Installs the current Rustune binary (and sibling CLI/GUI binary if present)

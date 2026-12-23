@@ -107,13 +107,16 @@ pub struct YtDlpOutput {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(windows)]
 fn quiet_command(binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[cfg(not(windows))]
+fn quiet_command(binary: &Path) -> Command {
+    Command::new(binary)
 }
 
 /// Runs the `yt-dlp` binary directly with argv execution (no shell).
