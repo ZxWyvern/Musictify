@@ -1,32 +1,42 @@
 # Rustune — Project Context (`CONTEXT.md`)
 
 > Concise, high-signal project context for human contributors and AI agents.
-> Source of truth: [PRD v2.1](docs/prd/PRD_v2.1.md) · License: [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu).
+> Repository: <https://github.com/ZxWyvern/Rustune> · Source of truth: [PRD v2.1](docs/prd/PRD_v2.1.md) · License: [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu).
 
-## 1. Product Vision & Principles
+## 1. Product Vision & Current Status (`v0.1.0` Ready-to-Ship)
 
-**Rustune** is an **offline-first**, Spotify-inspired desktop music player with **glassmorphism** aesthetics, written in **Rust**. Target platform is **Windows 11** (Linux follows after `v1.0`; macOS later).
+**Rustune** is an **offline-first**, Spotify-inspired desktop music player with **glassmorphism** aesthetics, written in **Rust**. Target platform is **Windows 11** (Linux CLI ships now; full Linux desktop port follows after `v1.0`; macOS later).
 
-- **Offline first:** Every core feature (playback, library management, search, stats, Smart Shuffle) works with zero network access.
+- **Current status:** `v0.1.0` ready-to-ship across an 8-crate Cargo workspace with:
+  - **GUI:** `iced 0.14` 3-panel glassmorphism shell (`rustune-gui` behind `gui` feature).
+  - **Audio:** `symphonia 0.6` decoding + optional `cpal 0.18` `PlaybackThread` (behind `hardware-audio` feature) + lock-free `ringbuf`.
+  - **Library & Storage:** SQLite (`rusqlite` + WAL + FTS5) with **migrations v1–v2**, `lofty 0.26` metadata extraction (including `genre`), `.m3u8` import/export, and `.musicbak` backup/restore.
+  - **Downloader:** `yt-dlp` `SidecarManager` (SHA-256 verification, consent gate, strict URL validator, safe filename sanitizer, 3-parallel persistent queue).
+  - **Analytics:** Play history, time summaries, top charts, **Listening Clock** (24h UTC histogram), **Daily Streak**, and Smart Shuffle.
+  - **CI & Release:** `.github/workflows/ci.yml` and `.github/workflows/release.yml` (Windows x64 portable ZIP with `rustune.exe` + `rustune-gui.exe`, Linux x64 CLI tarball, combined `SHA256SUMS.txt`).
+  - **Agent Skills:** 7 guides in [`.agents/skills/`](.agents/skills/) (`rustune-master`, `rust-best-practices`, `implement-and-optimize-realtime-audio`, `frontend-design`, `systematic-debugging`, `brainstorming`, `caveman`).
+
+Principles:
+- **Offline first:** Every core feature works with zero network access.
 - **User owns the data:** Open local formats (`SQLite`, `.m3u8`, `.json`, `.musicbak`), zero telemetry, no project-owned accounts or servers.
 - **Zero audio stutter:** The real-time audio thread is strictly isolated from network, database, and UI work.
-- **Honest performance targets:** Every KPI has both an *ambition target* and a *release pass threshold*, measured and recorded in [`docs/benchmarks.md`](docs/benchmarks.md).
+- **Honest performance targets:** Every KPI has both an *ambition target* and a *release pass threshold*, measured in [`docs/benchmarks.md`](docs/benchmarks.md).
 - **Small, useful releases:** Every phase ships a tagged, standalone-usable build with a changelog.
 
-Non-goals before `v1.0`: streaming/online catalog service, redistribution/sharing/public servers, social/cloud sync, mobile apps, Linux/macOS support.
+Non-goals before `v1.0`: streaming/online catalog service, redistribution/sharing/public servers, social/cloud sync, mobile apps, full Linux/macOS GUI ports.
 
 ## 2. Cargo Workspace (8 Crates)
 
 | Crate | Package Name | Responsibility |
 | --- | --- | --- |
 | `crates/core` | `rustune-core` | Domain models, shared traits, configuration, error types (`CoreError`) |
-| `crates/audio` | `rustune-audio` | Decoder, output, lock-free ring buffer, queue manager, gapless, seek, ReplayGain |
-| `crates/library` | `rustune-library` | SQLite access (WAL + FTS5), migrations, parallel scanner, metadata normalizer |
-| `crates/downloader` | `rustune-downloader` | `yt-dlp` sidecar manager, persistent queue, strict URL validator, filename sanitizer |
+| `crates/audio` | `rustune-audio` | `symphonia 0.6` decoder, optional `cpal 0.18` `PlaybackThread`, lock-free `ringbuf`, queue, gapless, seek |
+| `crates/library` | `rustune-library` | SQLite (`rusqlite` + WAL + FTS5, migrations v1–v2), `lofty 0.26` scanner (with `genre`), `.m3u8`, `.musicbak` |
+| `crates/downloader` | `rustune-downloader` | `yt-dlp` `SidecarManager`, 3-parallel persistent queue, strict URL validator, filename sanitizer |
 | `crates/sync` | `rustune-sync` | YT Music cookie session auth (experimental), incremental playlist sync |
-| `crates/stats` | `rustune-stats` | Play event recording, time summaries, top charts, Smart Shuffle algorithm |
+| `crates/stats` | `rustune-stats` | Play event recording, time summaries, top charts, Listening Clock & Streak, Smart Shuffle |
 | `crates/platform` | `rustune-platform` | OS media keys (SMTC on Windows / MPRIS on Linux), system tray, OS Keyring |
-| `crates/ui` | `rustune-ui` | Desktop app (`rustune` binary) and UI components (Iced + Mica spike; CLI MVP) |
+| `crates/ui` | `rustune-ui` | `rustune` CLI binary and optional `rustune-gui` (`iced 0.14`) 3-panel desktop app |
 
 ### Hard Dependency Rules
 
@@ -82,19 +92,9 @@ Sub-budgets (pass thresholds): UI runtime/compositor `120 MB`, Cover art WebP LR
 | **Phase 4** | `F-17`, `F-18`, play history, time summaries, top charts | Experimental cookie auth, incremental sync, local stats |
 | **Phase 5** | `F-09`, listening clock/streak, Recap Card, ambient color, Performance Mode, RAM audit | Full v1.0 KPI pass (`<= 250 MB` total RAM) |
 
-Deferred past `v1.0`: `F-27` (Smooth Flow), `F-28` (Genre enrichment), Linux/macOS ports, experimental Pure Rust YouTube downloader.
+Deferred past `v1.0`: `F-27` (Smooth Flow), `F-28` (Genre enrichment), full Linux/macOS GUI ports, experimental Pure Rust YouTube downloader.
 
-## 7. Open Questions
-
-- **Project license:** **RESOLVED** — `MIT License` is already selected and committed in [`LICENSE`](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu).
-- **UI toolkit lock:** Iced (primary) vs Dioxus/WebView2 (fallback) — locked at end of Phase 0.
-- **Audio output crate:** Direct `cpal` vs `rodio` — decided in Phase 0.
-- **SQLite crate:** `rusqlite` (current workspace choice, see [ADR-0002](docs/adr/0002-database-rusqlite-fts5.md)) vs `sqlx` — confirmed in Phase 0.
-- **WebM/Opus seek strategy:** Direct `symphonia` seek, custom seek index, or lightweight remux — decided in Phase 0.
-- **Windows distribution format:** MSIX/MSI, portable ZIP, or both — before `v0.1`.
-- **UI localization:** Indonesian + English from day one or phased — before `v0.1`.
-
-## 8. Quick-Start Commands
+## 7. Quick-Start Commands
 
 ```bash
 # Check formatting, lints, and run all workspace tests
@@ -102,16 +102,23 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Run the MVP CLI binary
+# Launch the Iced 0.14 GUI with hardware audio
+cargo run -p rustune-ui --features "gui,hardware-audio" --bin rustune-gui
+
+# Run the CLI binary
 cargo run -p rustune-ui --bin rustune -- doctor
 cargo run -p rustune-ui --bin rustune -- scan --root ./music --db ./library.db
 cargo run -p rustune-ui --bin rustune -- search --db ./library.db --query "lofi"
 cargo run -p rustune-ui --bin rustune -- stats --db ./library.db
 cargo run -p rustune-ui --bin rustune -- shuffle --db ./library.db --min-sep 3 --seed 42
+cargo run -p rustune-ui --bin rustune -- export-m3u8 --db ./library.db --playlist "Favorites" --out ./favorites.m3u8
+cargo run -p rustune-ui --bin rustune -- import-m3u8 --db ./library.db --file ./favorites.m3u8 --name "Favorites"
+cargo run -p rustune-ui --bin rustune -- backup --db ./library.db --out ./rustune-backup.musicbak
+cargo run -p rustune-ui --bin rustune -- restore --bundle ./rustune-backup.musicbak --db ./library-restored.db
 cargo run -p rustune-ui --bin rustune -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
 ```
 
-## 9. Key Documentation
+## 8. Key Documentation
 
 - [PRD v2.1](docs/prd/PRD_v2.1.md) — full product requirements
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — 8-crate architecture, thread model, SQLite schema, portability
