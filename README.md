@@ -4,23 +4,66 @@ An **offline-first**, Spotify-style desktop music player with **glassmorphism** 
 
 Play, organize, search, and analyze your local music collection completely offline with zero telemetry and zero audio stutter. When online, optionally import and archive playlists from YouTube Music via a user-consented, SHA-256-verified `yt-dlp` sidecar.
 
-> **Target Platform:** Windows 11 (Linux port follows after `v1.0`) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
+> **Repository:** <https://github.com/ZxWyvern/Rustune> · **Version:** `v0.1.0` · **Target Platform:** Windows 11 (Linux CLI available now; full Linux desktop port follows after `v1.0`) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
 
 ---
 
-## Legal Disclaimer
+## What Works Right Now (`v0.1.0`)
 
-Downloading content from YouTube may violate YouTube's Terms of Service and applicable copyright laws in some jurisdictions.
+- **3-Panel Glassmorphism GUI (`iced 0.14`)** — Left sidebar, virtualized-ready main stage, and bottom Now Playing bar via `rustune-gui`.
+- **Isolated Audio Engine (`symphonia 0.6` + optional `cpal 0.18`)** — Lock-free ring buffer (`ringbuf`), queue manager, and dedicated `PlaybackThread` with zero `tokio` dependency inside `rustune-audio`.
+- **Rich Local Metadata (`lofty 0.26`)** — Parallel folder scanning with normalized tags including `genre`.
+- **SQLite WAL + FTS5 Library (migrations v1–v2)** — Fast prefix search across tracks, artists, and albums with safe, versioned schema migrations.
+- **Verified `yt-dlp` Sidecar & 3-Parallel Queue** — `SidecarManager` with explicit consent gate, strict URL allowlisting, safe filename sanitization, SHA-256 verification, and persistent download queue.
+- **Portable Playlists & Backups** — Export/import `.m3u8` playlists and full `.musicbak` library backup/restore bundles.
+- **Listening Analytics & Smart Shuffle** — Local play history, time summaries, top charts, **Listening Clock** (24h UTC activity histogram), **Daily Streak**, and artist-separated Smart Shuffle.
+- **Developer & Agent Skills** — 7 specialized guides bundled in [`.agents/skills/`](.agents/skills/) (`rustune-master`, `rust-best-practices`, `implement-and-optimize-realtime-audio`, `frontend-design`, `systematic-debugging`, `brainstorming`, `caveman`).
 
-- The optional downloader feature is intended strictly for **personal archiving of content you have the right to download**.
-- Rustune does **not** promote free music piracy and provides **no** redistribution, file-sharing, or server features.
-- The `yt-dlp` binary is **never bundled** in this repository or its installers. It is downloaded from official GitHub Releases only after you explicitly accept the first-run consent dialog and is verified with `SHA-256`.
-- **Offline Strict mode** disables all outbound network access.
-- Users are solely responsible for complying with laws and terms of service in their jurisdiction.
+---
 
-### Windows SmartScreen Note
+## Quick-Start
 
-Pre-release / unsigned Windows builds may trigger a **Windows Defender SmartScreen** warning. Always verify release artifacts against the published `SHA256SUMS.txt` checksum file before running. Code signing will be considered once the project stabilizes.
+Requires Rust (stable toolchain) installed via `rustup`.
+
+```bash
+# Build, lint, and run all workspace tests
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Launch the 3-panel Glassmorphism GUI with hardware audio
+cargo run -p rustune-ui --features "gui,hardware-audio" --bin rustune-gui
+```
+
+### CLI Commands (`rustune`)
+
+```bash
+# Runtime diagnostics, glassmorphism/WCAG defaults & security guardrails
+cargo run -p rustune-ui --bin rustune -- doctor
+
+# Scan a local music folder into SQLite (WAL + FTS5)
+cargo run -p rustune-ui --bin rustune -- scan --root ./music --db ./library.db
+
+# Instant FTS5 prefix search
+cargo run -p rustune-ui --bin rustune -- search --db ./library.db --query "lofi"
+
+# Listening summaries, Listening Clock & Daily Streak
+cargo run -p rustune-ui --bin rustune -- stats --db ./library.db
+
+# Generate a Smart Shuffle order (artist separation default = 3)
+cargo run -p rustune-ui --bin rustune -- shuffle --db ./library.db --min-sep 3 --seed 42
+
+# Export / import M3U8 playlists
+cargo run -p rustune-ui --bin rustune -- export-m3u8 --db ./library.db --playlist "Favorites" --out ./favorites.m3u8
+cargo run -p rustune-ui --bin rustune -- import-m3u8 --db ./library.db --file ./favorites.m3u8 --name "Favorites"
+
+# Backup / restore portable .musicbak library bundles
+cargo run -p rustune-ui --bin rustune -- backup --db ./library.db --out ./rustune-backup.musicbak
+cargo run -p rustune-ui --bin rustune -- restore --bundle ./rustune-backup.musicbak --db ./library-restored.db
+
+# Validate a YouTube / YouTube Music URL and preview its sanitized filename
+cargo run -p rustune-ui --bin rustune -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+```
 
 ---
 
@@ -31,46 +74,31 @@ Rustune is organized as an **8-crate Cargo workspace** keeping the core portable
 | Crate | Purpose |
 | --- | --- |
 | `rustune-core` | Domain models, shared traits, configuration, error types |
-| `rustune-audio` | Lock-free ring buffer (`ringbuf`), queue manager, playback engine (**no `tokio`**) |
-| `rustune-library` | SQLite (`rusqlite` + WAL + FTS5), safe migrations, parallel scanner, metadata normalizer |
-| `rustune-downloader` | `yt-dlp` sidecar manager, strict URL validator, filename sanitizer, persistent queue |
+| `rustune-audio` | `symphonia 0.6` decoder, optional `cpal 0.18` `PlaybackThread`, lock-free `ringbuf`, queue (**no `tokio`**) |
+| `rustune-library` | SQLite (`rusqlite` + WAL + FTS5, migrations v1–v2), `lofty 0.26` scanner, `.m3u8` & `.musicbak` |
+| `rustune-downloader` | `yt-dlp` `SidecarManager`, strict URL validator, filename sanitizer, 3-parallel persistent queue |
 | `rustune-sync` | Experimental YT Music cookie auth & incremental playlist sync |
-| `rustune-stats` | Local play history, time summaries, top charts, Smart Shuffle |
+| `rustune-stats` | Play history, time summaries, top charts, Listening Clock & Streak, Smart Shuffle |
 | `rustune-platform` | OS media keys (SMTC/MPRIS), tray, OS Keyring (zero plaintext fallback) |
-| `rustune-ui` | Desktop application & `rustune` MVP CLI binary |
+| `rustune-ui` | `rustune` CLI binary and optional `rustune-gui` (`iced 0.14`) desktop app |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`CONTEXT.md`](CONTEXT.md) for diagrams and enforced invariants.
 
 ---
 
-## MVP Quick-Start
+## Legal Disclaimer
 
-Requires Rust (stable toolchain) installed via `rustup`.
+Downloading content from YouTube may violate YouTube's Terms of Service and applicable copyright laws in some jurisdictions.
 
-```bash
-# Build, lint, and run all workspace tests
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+- The optional downloader feature is intended strictly for **personal archiving of content you have the right to download**.
+- Rustune does **not** promote free music piracy and provides **no** redistribution, file-sharing, or server features.
+- The `yt-dlp` binary is **never bundled** in this repository or its release archives. It is downloaded from official GitHub Releases only after you explicitly accept the first-run consent dialog and is verified with `SHA-256`.
+- **Offline Strict mode** disables all outbound network access.
+- Users are solely responsible for complying with laws and terms of service in their jurisdiction.
 
-# Inspect runtime status, glassmorphism/WCAG defaults & security guardrails
-cargo run -p rustune-ui --bin rustune -- doctor
+### Windows SmartScreen Note
 
-# Scan a local music folder into SQLite (WAL + FTS5)
-cargo run -p rustune-ui --bin rustune -- scan --root ./music --db ./library.db
-
-# Instant FTS5 prefix search
-cargo run -p rustune-ui --bin rustune -- search --db ./library.db --query "lofi"
-
-# View local listening statistics
-cargo run -p rustune-ui --bin rustune -- stats --db ./library.db
-
-# Generate a Smart Shuffle order (artist separation default = 3)
-cargo run -p rustune-ui --bin rustune -- shuffle --db ./library.db --min-sep 3 --seed 42
-
-# Validate a YouTube / YouTube Music URL and preview its sanitized filename
-cargo run -p rustune-ui --bin rustune -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
-```
+Pre-release / unsigned Windows builds may trigger a **Windows Defender SmartScreen** warning. Always verify release artifacts against the published `SHA256SUMS.txt` checksum file before running. Code signing will be considered once the project stabilizes.
 
 ---
 
@@ -84,10 +112,10 @@ cargo run -p rustune-ui --bin rustune -- validate-url "https://music.youtube.com
 - [`docs/benchmarks.md`](docs/benchmarks.md) — KPI & RAM tracking template
 - [`docs/adr/`](docs/adr/) — Architecture Decision Records
 
-## Contributing
+## Contributing & Security
 
-Contributions are welcome! Check [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and look for issues labeled `good first issue`, `help wanted`, or `needs-design`.
+Contributions are welcome! Check [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and look for issues labeled `good first issue`, `help wanted`, or `needs-design`. Please report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md).
 
-## Security
+## License
 
-Please report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md).
+[MIT License](LICENSE) — Copyright © 2026 ZxWyvern / Schreina / Pandu.

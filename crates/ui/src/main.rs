@@ -1,16 +1,23 @@
 //! `rustune` — MVP CLI wired across the 8-crate Rustune workspace.
 
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use rustune_audio::{split_pcm_ring, AudioEngine, PlaybackState};
-use rustune_core::model::AppConfig;
+use rustune_core::model::{AppConfig, Playlist, PlaylistSource};
 use rustune_downloader::{sanitize_filename, validate_youtube_url};
-use rustune_library::{scan_directory, LibraryDb, SUPPORTED_EXTENSIONS};
+use rustune_library::{
+    export_m3u8, export_musicbak, import_musicbak, match_m3u8_to_library, parse_m3u8,
+    scan_directory, LibraryDb, SUPPORTED_EXTENSIONS,
+};
 use rustune_platform::{NoopMediaController, SystemKeyringStore};
-use rustune_stats::{compute_summary, smart_shuffle, top_tracks, SmartShuffleConfig};
+use rustune_stats::{
+    compute_patterns, compute_summary, smart_shuffle, top_tracks, SmartShuffleConfig,
+};
 use rustune_sync::EXPERIMENTAL_COOKIE_AUTH_WARNING;
 use rustune_ui::{
     contrast_ratio, needs_dark_scrim, GLASS_BG, GLASS_BORDER, MIN_CONTRAST_RATIO,
@@ -66,6 +73,38 @@ enum Commands {
     },
     /// Validates a YouTube Music URL and prints a sanitized filename preview.
     ValidateUrl { url: String },
+    /// Exports a playlist by ID or name to a portable UTF-8 `.m3u8` file.
+    ExportM3u8 {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        playlist: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Imports a `.m3u8` playlist file and matches entries against the local library.
+    ImportM3u8 {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    /// Exports a portable `.musicbak` backup bundle (library DB + non-secret config).
+    Backup {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Restores a portable `.musicbak` backup bundle into a target database path.
+    Restore {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        db: PathBuf,
+    },
 }
 
 fn now_epoch_ms() -> i64 {
@@ -172,7 +211,8 @@ fn cmd_stats(db_path: &Path, limit: usize) -> Result<()> {
     let db = LibraryDb::open(db_path)
         .with_context(|| format!("failed to open database {}", db_path.display()))?;
     let events = db.list_play_events(100_000)?;
-    let summary = compute_summary(&events, now_epoch_ms());
+    let now_ms = now_epoch_ms();
+    let summary = compute_summary(&events, now_ms);
     println!("Listening Statistics");
     println!("--------------------");
     println!(
@@ -199,6 +239,21 @@ fn cmd_stats(db_path: &Path, limit: usize) -> Result<()> {
         "All time:  {} ({} plays)",
         format_duration_ms(summary.all_time.listened_ms),
         summary.all_time.play_count
+    );
+
+    let patterns = compute_patterns(&events, now_ms);
+    println!("\nListening Clock:");
+    match patterns.peak_hour_utc {
+        Some(hour) => println!(
+            "Peak hour: {:02}:00 UTC ({} plays)",
+            hour, patterns.hourly_plays[hour]
+        ),
+        None => println!("Peak hour: no valid scrobbles yet"),
+    }
+    println!("\nDaily Streak:");
+    println!(
+        "Current:   {} day(s) | Longest: {} day(s)",
+        patterns.current_streak_days, patterns.longest_streak_days
     );
 
     let top = top_tracks(&events, limit);
@@ -256,6 +311,106 @@ fn cmd_validate_url(raw_url: &str) -> Result<()> {
     Ok(())
 }
 
+fn cmd_export_m3u8(db_path: &Path, playlist_query: &str, out_path: &Path) -> Result<()> {
+    let db = LibraryDb::open(db_path)
+        .with_context(|| format!("failed to open database {}", db_path.display()))?;
+    let playlists = db.list_playlists()?;
+    let playlist = playlists
+        .iter()
+        .find(|p| p.id == playlist_query)
+        .or_else(|| {
+            playlists
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(playlist_query))
+        });
+
+    let Some(pl) = playlist else {
+        bail!("playlist not found: '{playlist_query}'");
+    };
+
+    let all_tracks = db.list_tracks(0, 100_000)?;
+    let by_id: HashMap<&str, _> = all_tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let ordered_tracks: Vec<_> = pl
+        .track_ids
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()).copied().cloned())
+        .collect();
+
+    let content = export_m3u8(&pl.name, &ordered_tracks);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create output directory {}", parent.display())
+            })?;
+        }
+    }
+    fs::write(out_path, content)
+        .with_context(|| format!("failed to write playlist to {}", out_path.display()))?;
+    println!(
+        "Exported playlist '{}' ({} track(s)) to {}",
+        pl.name,
+        ordered_tracks.len(),
+        out_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_import_m3u8(db_path: &Path, file_path: &Path, name: &str) -> Result<()> {
+    let db = LibraryDb::open(db_path)
+        .with_context(|| format!("failed to open database {}", db_path.display()))?;
+    let content = fs::read_to_string(file_path)
+        .with_context(|| format!("failed to read playlist file {}", file_path.display()))?;
+    let entries = parse_m3u8(&content);
+    let library_tracks = db.list_tracks(0, 100_000)?;
+    let report = match_m3u8_to_library(&entries, &library_tracks);
+
+    let now_ms = now_epoch_ms();
+    let playlist = Playlist {
+        id: format!("pl-{now_ms}"),
+        name: name.to_string(),
+        description: Some(format!("Imported from {}", file_path.display())),
+        source: PlaylistSource::Local,
+        track_ids: report.matched_track_ids.clone(),
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    db.create_playlist(&playlist)?;
+
+    println!(
+        "Imported playlist '{}' (id={}): matched={}, unmatched={}",
+        playlist.name,
+        playlist.id,
+        report.matched_track_ids.len(),
+        report.unmatched_entries.len()
+    );
+    Ok(())
+}
+
+fn cmd_backup(db_path: &Path, out_path: &Path) -> Result<()> {
+    let db = LibraryDb::open(db_path)
+        .with_context(|| format!("failed to open database {}", db_path.display()))?;
+    let manifest = export_musicbak(&db, out_path, &AppConfig::default())
+        .with_context(|| format!("failed to export backup to {}", out_path.display()))?;
+    println!(
+        "Backup created: schema_version={}, format_version={}, path={}",
+        manifest.schema_version,
+        manifest.format_version,
+        out_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_restore(bundle_path: &Path, db_path: &Path) -> Result<()> {
+    let (manifest, _config, restored_path) = import_musicbak(bundle_path, db_path)
+        .with_context(|| format!("failed to restore backup from {}", bundle_path.display()))?;
+    println!(
+        "Backup restored: schema_version={}, path={}",
+        manifest.schema_version,
+        restored_path.display()
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -269,5 +424,9 @@ fn main() -> Result<()> {
         Commands::Stats { db, limit } => cmd_stats(&db, limit),
         Commands::Shuffle { db, min_sep, seed } => cmd_shuffle(&db, min_sep, seed),
         Commands::ValidateUrl { url } => cmd_validate_url(&url),
+        Commands::ExportM3u8 { db, playlist, out } => cmd_export_m3u8(&db, &playlist, &out),
+        Commands::ImportM3u8 { db, file, name } => cmd_import_m3u8(&db, &file, &name),
+        Commands::Backup { db, out } => cmd_backup(&db, &out),
+        Commands::Restore { bundle, db } => cmd_restore(&bundle, &db),
     }
 }
