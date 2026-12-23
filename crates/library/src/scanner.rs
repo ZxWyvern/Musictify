@@ -11,7 +11,10 @@ use crate::db::LibraryDb;
 use crate::error::LibraryError;
 
 /// Audio extensions indexed by the parallel folder scanner.
-pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "opus", "m4a", "ogg", "webm"];
+///
+/// Legacy `.webm` downloads are excluded because the bundled `symphonia`
+/// build has no Opus decoder and imports now target decodable AAC/`m4a`.
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "opus", "m4a", "ogg"];
 
 /// Summary returned by [`scan_directory`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -34,6 +37,10 @@ pub fn scan_directory(db: &LibraryDb, root_dir: &Path) -> Result<ScanSummary, Li
             root_dir.display()
         )));
     }
+
+    // Merge legacy absolute/relative duplicates, canonicalize paths, and prune
+    // tracks for formats that can no longer be decoded (e.g. old `.webm`).
+    db.reconcile_library_paths(&[root_dir.to_path_buf()])?;
 
     let existing = db.load_indexed_file_stamps()?;
     let now_ms = SystemTime::now()
@@ -88,7 +95,23 @@ pub fn scan_directory(db: &LibraryDb, root_dir: &Path) -> Result<ScanSummary, Li
                 .and_then(|s| s.to_str())
                 .unwrap_or("Unknown Title");
 
-            let tags = crate::metadata::read_audio_metadata(abs_path);
+            let mut tags = crate::metadata::read_audio_metadata(abs_path);
+            if tags.title.is_none() || tags.artist.is_none() {
+                if let Some(sidecar) = crate::metadata::read_yt_dlp_sidecar_metadata(abs_path) {
+                    if tags.title.is_none() {
+                        tags.title = sidecar.title;
+                    }
+                    if tags.artist.is_none() {
+                        tags.artist = sidecar.artist;
+                    }
+                    if tags.album.is_none() {
+                        tags.album = sidecar.album;
+                    }
+                    if tags.duration_ms.is_none() {
+                        tags.duration_ms = sidecar.duration_ms;
+                    }
+                }
+            }
             let (fallback_artist, fallback_title) = parse_artist_title_from_stem(stem);
             let artist = tags
                 .artist
@@ -145,4 +168,35 @@ fn parse_artist_title_from_stem(stem: &str) -> (String, String) {
         }
     }
     ("Unknown Artist".to_string(), stem.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn uses_yt_dlp_sidecar_metadata_when_audio_has_no_tags() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("vid123.m4a"), b"fake-audio").unwrap();
+        fs::write(
+            root.join("vid123.info.json"),
+            r#"{"title":"Real Title","uploader":"Real Artist - Topic","duration":123.5}"#,
+        )
+        .unwrap();
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        scan_directory(&db, root).unwrap();
+
+        let tracks = db.list_tracks(0, 10).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "Real Title");
+        assert_eq!(tracks[0].artist, "Real Artist");
+        assert_eq!(tracks[0].duration_ms, 123_500);
+        assert_eq!(tracks[0].file_path, "vid123.m4a");
+    }
 }

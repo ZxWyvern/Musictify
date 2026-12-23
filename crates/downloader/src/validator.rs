@@ -10,12 +10,15 @@ const ALLOWED_HOSTS: &[&str] = &[
     "youtu.be",
 ];
 
-const FORBIDDEN_CHARS: &[char] = &[';', '|', '&', '$', '`', '>', '<', '\n', '\r', '\0'];
+// `&` is intentionally allowed: it is a normal query separator in YouTube
+// share URLs (`watch?v=...&list=...`). Commands are always invoked via argv
+// without a shell, so shell metacharacters do not create injection risk.
+const FORBIDDEN_CHARS: &[char] = &[';', '|', '$', '`', '>', '<', '\n', '\r', '\0'];
 
 /// Strictly validates a YouTube or YouTube Music URL.
 ///
 /// Enforces:
-/// - No ASCII control or shell metacharacters
+/// - No ASCII control or shell-dangerous characters
 /// - `https` scheme only
 /// - Host in the exact YouTube allowlist (case-insensitive)
 /// - No embedded userinfo (`user:pass@host`)
@@ -69,6 +72,8 @@ mod tests {
             "https://m.youtube.com/watch?v=abc123",
             "https://youtu.be/dQw4w9WgXcQ",
             "https://MUSIC.YOUTUBE.COM/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&index=2",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=share-token",
         ];
         for raw in valid {
             assert!(validate_youtube_url(raw).is_ok(), "should accept {raw}");
@@ -100,10 +105,10 @@ mod tests {
         let bad = [
             "https://youtube.com/watch?v=abc;rm -rf /",
             "https://youtube.com/watch?v=abc|cat /etc/passwd",
-            "https://youtube.com/watch?v=abc&whoami",
             "https://youtube.com/watch?v=$(id)",
             "https://youtube.com/watch?v=`id`",
             "https://youtube.com/watch?v=abc\nwhoami",
+            "https://youtube.com/watch?v=abc>out.txt",
             "https://user:pass@youtube.com/watch?v=abc",
         ];
         for raw in bad {

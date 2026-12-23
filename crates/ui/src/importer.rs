@@ -11,18 +11,27 @@
 
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
 
 use rustune_downloader::{
     parse_sha256_sum_for_asset, platform_asset_name, validate_youtube_url, SidecarManager,
 };
 
-/// Default local directory where imported YouTube audio files are saved.
-pub const DEFAULT_DOWNLOAD_DIR: &str = "downloads";
+use crate::import_progress::{ImportProgressHandle, PROGRESS_PREFIX, PROGRESS_TEMPLATE};
+
+pub use crate::settings::DEFAULT_DOWNLOAD_DIR;
 
 /// Local sidecar directory checked before `PATH`.
 pub const LOCAL_BIN_DIR: &str = "rustune_bin";
+
+/// Format selector restricted to native AAC-in-MP4 audio so `symphonia` can
+/// decode every imported file without `ffmpeg` or Opus support. Never falls
+/// back to undecodable `.webm`/Opus streams.
+pub const IMPORT_FORMAT_SELECTOR: &str =
+    "bestaudio[ext=m4a][acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]";
 
 /// Result of running a `yt-dlp` import job.
 #[derive(Debug, Clone)]
@@ -31,6 +40,8 @@ pub struct ImportReport {
     pub playlist_name: Option<String>,
     pub is_playlist: bool,
     pub output_tail: String,
+    pub succeeded: usize,
+    pub failed: usize,
 }
 
 /// Result of installing or updating the verified `yt-dlp` sidecar.
@@ -41,14 +52,52 @@ pub struct SidecarReport {
     pub was_update: bool,
 }
 
-/// Returns `true` when the URL targets a YouTube playlist (`list=...`).
+/// Returns `true` when the URL targets a YouTube playlist.
+///
+/// A normal `watch?v=...&list=...` share URL is treated as a single track, not
+/// a playlist, because the explicit video ID means the user wants that song.
 pub fn is_playlist_url(raw_url: &str) -> bool {
     validate_youtube_url(raw_url)
         .map(|u| {
-            u.query_pairs().any(|(k, v)| k == "list" && !v.is_empty())
-                || u.path().contains("/playlist")
+            let path = u.path();
+            if path.contains("/playlist") {
+                return true;
+            }
+            let has_list = u.query_pairs().any(|(k, v)| k == "list" && !v.is_empty());
+            if !has_list {
+                return false;
+            }
+            let has_video_query = u.query_pairs().any(|(k, v)| k == "v" && !v.is_empty());
+            let is_short_link = u
+                .host_str()
+                .map(|host| host.eq_ignore_ascii_case("youtu.be"))
+                .unwrap_or(false);
+            let has_short_id = is_short_link
+                && path
+                    .trim_matches('/')
+                    .split('/')
+                    .next()
+                    .map(|segment| !segment.is_empty())
+                    .unwrap_or(false);
+            !(has_video_query || has_short_id)
         })
         .unwrap_or(false)
+}
+
+/// Windows process creation flag that prevents console child processes
+/// (`yt-dlp.exe`, `curl.exe`) from flashing a `cmd` window in the GUI.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Creates a child command without opening a console window on Windows.
+fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 /// Locates a user-installed or auto-downloaded `yt-dlp` executable without a shell.
@@ -72,7 +121,7 @@ pub fn find_yt_dlp() -> Option<PathBuf> {
 
 /// Reads the installed `yt-dlp` version string (`yt-dlp --version`).
 pub fn get_yt_dlp_version(binary: &Path) -> Option<String> {
-    let output = Command::new(binary).arg("--version").output().ok()?;
+    let output = quiet_command(binary).arg("--version").output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -91,7 +140,7 @@ fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, String> {
     } else {
         "curl"
     };
-    let output = Command::new(curl_bin)
+    let output = quiet_command(curl_bin)
         .args([
             "--fail",
             "--silent",
@@ -171,9 +220,12 @@ pub fn build_import_args(validated_url: &str, output_dir: &Path, playlist: bool)
         },
         "--no-warnings".to_string(),
         "--ignore-errors".to_string(),
+        "--newline".to_string(),
+        "--progress-template".to_string(),
+        PROGRESS_TEMPLATE.to_string(),
         "--write-info-json".to_string(),
         "-f".to_string(),
-        "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio".to_string(),
+        IMPORT_FORMAT_SELECTOR.to_string(),
         "--output".to_string(),
         output_template,
         "--".to_string(),
@@ -181,110 +233,156 @@ pub fn build_import_args(validated_url: &str, output_dir: &Path, playlist: bool)
     ]
 }
 
-/// Extracted track metadata from a `yt-dlp` `.info.json` sidecar file.
-#[derive(Debug, Clone, Default)]
-pub struct SidecarTrackMeta {
-    pub title: Option<String>,
-    pub artist: Option<String>,
-    pub album: Option<String>,
-    pub duration_ms: Option<u64>,
-}
-
-/// Reads metadata from `<audio_stem>.info.json` if present, then removes the
-/// temporary `.info.json` file so the downloads folder stays clean.
-pub fn take_info_json_for_audio(audio_path: &Path) -> Option<SidecarTrackMeta> {
-    let stem = audio_path.file_stem()?;
-    let info_path = audio_path
-        .parent()?
-        .join(format!("{}.info.json", stem.to_string_lossy()));
-    let raw = fs::read_to_string(&info_path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let _ = fs::remove_file(&info_path);
-
-    let title = v
-        .get("track")
-        .or_else(|| v.get("title"))
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    let artist_raw = v
-        .get("artist")
-        .or_else(|| v.get("creator"))
-        .or_else(|| v.get("uploader"))
-        .or_else(|| v.get("channel"))
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.strip_suffix(" - Topic").unwrap_or(s).trim().to_string());
-
-    let album = v
-        .get("album")
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    let duration_ms = v
-        .get("duration")
-        .and_then(|x| x.as_f64())
-        .filter(|d| d.is_finite() && *d >= 0.0)
-        .map(|d| (d * 1000.0) as u64);
-
-    Some(SidecarTrackMeta {
-        title,
-        artist: artist_raw,
-        album,
-        duration_ms,
-    })
-}
-
-/// Runs `yt-dlp` synchronously on a background worker thread.
+/// Runs `yt-dlp` synchronously on a background worker thread, streaming
+/// per-song progress into `progress`.
 pub fn run_import(
     binary: PathBuf,
     raw_url: String,
     output_dir: PathBuf,
     playlist_name: Option<String>,
+    progress: ImportProgressHandle,
 ) -> Result<ImportReport, String> {
-    let validated =
-        validate_youtube_url(raw_url.trim()).map_err(|e| format!("Invalid YouTube URL: {e}"))?;
+    let validated = validate_youtube_url(raw_url.trim()).map_err(|e| {
+        let message = format!("Invalid YouTube URL: {e}");
+        progress.record_error(None, &message);
+        message
+    })?;
     let is_playlist = is_playlist_url(validated.as_str());
 
-    fs::create_dir_all(&output_dir)
-        .map_err(|e| format!("Could not create download folder: {e}"))?;
-
-    let args = build_import_args(validated.as_str(), &output_dir, is_playlist);
-    let output = Command::new(&binary)
-        .args(&args)
-        .output()
-        .map_err(|e| format!("Could not launch yt-dlp: {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    if !output.status.success() {
-        let msg = stderr
-            .lines()
-            .last()
-            .or_else(|| stdout.lines().last())
-            .unwrap_or("yt-dlp exited with an error");
-        return Err(format!("Import failed: {msg}"));
+    if let Err(err) = fs::create_dir_all(&output_dir) {
+        let message = format!("Could not create download folder: {err}");
+        progress.record_error(None, &message);
+        return Err(message);
     }
 
-    let tail = stdout
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("Download complete.")
-        .to_string();
+    let args = build_import_args(validated.as_str(), &output_dir, is_playlist);
+    let mut child = match quiet_command(&binary)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            let message = format!("Could not launch yt-dlp: {err}");
+            progress.record_error(None, &message);
+            return Err(message);
+        }
+    };
 
+    let stderr_progress = progress.clone();
+    let stderr_thread = child
+        .stderr
+        .take()
+        .map(|stderr| thread::spawn(move || read_stderr_loop(stderr, &stderr_progress)));
+
+    let mut output_tail: Option<String> = None;
+    let mut stdout_error: Option<String> = None;
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&buf);
+                    for segment in text.split(['\r', '\n']) {
+                        let trimmed = segment.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        progress.record_line(trimmed);
+                        if !trimmed.starts_with(PROGRESS_PREFIX) {
+                            output_tail = Some(trimmed.to_string());
+                        }
+                    }
+                }
+                Err(err) => {
+                    stdout_error = Some(format!("Could not read yt-dlp output: {err}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    if stdout_error.is_some() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    let (stderr_last_error, stderr_last_line) = stderr_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or((None, None));
+
+    let exit_success =
+        status.as_ref().map(|s| s.success()).unwrap_or(false) && stdout_error.is_none();
+    let fallback_error = if exit_success {
+        None
+    } else {
+        stdout_error
+            .or(stderr_last_error)
+            .or(stderr_last_line)
+            .or_else(|| output_tail.clone())
+            .or_else(|| status.as_ref().err().map(|e| e.to_string()))
+    };
+
+    if let Err(err) = status {
+        let message = format!("Could not wait for yt-dlp: {err}");
+        progress.finalize(false, Some(&message));
+        return Err(format!("Import failed: {message}"));
+    }
+
+    let outcome = progress.finalize(exit_success, fallback_error.as_deref());
+
+    if outcome.succeeded == 0 {
+        let message = fallback_error
+            .or(outcome.first_error)
+            .unwrap_or_else(|| "yt-dlp finished without downloading any tracks.".to_string());
+        return Err(format!("Import failed: {message}"));
+    }
+
+    let tail = output_tail.unwrap_or_else(|| "Download complete.".to_string());
     Ok(ImportReport {
         output_dir,
         playlist_name,
         is_playlist,
         output_tail: tail,
+        succeeded: outcome.succeeded,
+        failed: outcome.failed,
     })
+}
+
+fn read_stderr_loop<R: Read>(
+    stderr: R,
+    progress: &ImportProgressHandle,
+) -> (Option<String>, Option<String>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    let mut last_error = None;
+    let mut last_line = None;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                for segment in text.split(['\r', '\n']) {
+                    let trimmed = segment.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    progress.record_line(trimmed);
+                    if trimmed.starts_with("ERROR:") {
+                        last_error = Some(trimmed.to_string());
+                    }
+                    last_line = Some(trimmed.to_string());
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (last_error, last_line)
 }
 
 #[cfg(test)]
@@ -302,6 +400,13 @@ mod tests {
         assert!(!is_playlist_url(
             "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
         ));
+        assert!(!is_playlist_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&index=2"
+        ));
+        assert!(!is_playlist_url(
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=share-token"
+        ));
+        assert!(!is_playlist_url("https://youtu.be/dQw4w9WgXcQ?list=RD123"));
         assert!(!is_playlist_url("https://evil.example/playlist?list=PL1"));
     }
 
@@ -313,7 +418,16 @@ mod tests {
             true,
         );
         assert!(args.contains(&"--yes-playlist".to_string()));
+        assert!(args.contains(&"--newline".to_string()));
+        assert!(args.contains(&"--progress-template".to_string()));
+        assert!(args.contains(&PROGRESS_TEMPLATE.to_string()));
         assert!(args.iter().any(|a| a.contains("%(id)s.%(ext)s")));
+        let format_idx = args.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(
+            args.get(format_idx + 1).map(String::as_str),
+            Some(IMPORT_FORMAT_SELECTOR)
+        );
+        assert!(!args.iter().any(|a| a == "bestaudio"));
         let sentinel = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(
             args.get(sentinel + 1).map(String::as_str),

@@ -102,10 +102,24 @@ pub struct YtDlpOutput {
     pub stderr: String,
 }
 
+/// Windows process creation flag that suppresses console windows for child
+/// processes spawned by the GUI binary.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn quiet_command(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Runs the `yt-dlp` binary directly with argv execution (no shell).
 pub async fn run_yt_dlp(binary: &Path, args: &YtDlpArgs) -> Result<YtDlpOutput, DownloadError> {
     let argv = args.build();
-    let output = Command::new(binary).args(&argv).output().await?;
+    let output = quiet_command(binary).args(&argv).output().await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

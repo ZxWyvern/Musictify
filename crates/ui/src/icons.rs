@@ -14,14 +14,6 @@ fn render<'a>(bytes: &'static [u8], size: f32, color: Color) -> Svg<'a> {
         .style(move |_, _| svg::Style { color: Some(color) })
 }
 
-pub fn logo<'a>(size: f32, color: Color) -> Svg<'a> {
-    render(
-        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="12" cy="12" r="9.5" stroke-opacity="0.35"/><path d="M7.5 10.2c2.9-.9 6.1-.6 9 .8M8.2 13.4c2.4-.7 5-.5 7.4.7M9.2 16.4c1.8-.5 3.7-.3 5.4.5"/></svg>"##,
-        size,
-        color,
-    )
-}
-
 pub fn home<'a>(size: f32, color: Color, filled: bool) -> Svg<'a> {
     let bytes: &'static [u8] = if filled {
         br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12.7 3.3a1 1 0 0 0-1.4 0l-7.5 6.8a1 1 0 0 0-.3.7V20a1 1 0 0 0 1 1h5v-6h5v6h5a1 1 0 0 0 1-1v-9.2a1 1 0 0 0-.3-.7l-7.5-6.8z"/></svg>"##

@@ -1,4 +1,10 @@
 //! Entry point for the `rustune-gui` native desktop application (Iced 0.14).
+//!
+//! Marked as a Windows GUI-subsystem binary so double-clicking
+//! `rustune-gui.exe` launches only the app window without an accompanying
+//! console window. (The CLI binary `rustune.exe` remains a console app.)
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use rustune_ui::gui::RustuneApp;
 

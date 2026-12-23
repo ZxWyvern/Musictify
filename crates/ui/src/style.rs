@@ -7,7 +7,7 @@
 //! immediately.
 
 use iced::gradient;
-use iced::widget::{button, container, rule, scrollable, slider, text_input};
+use iced::widget::{button, container, progress_bar, rule, scrollable, slider, text_input};
 use iced::{Background, Border, Color, Radians, Shadow};
 
 use crate::hot_reload::Palette;
@@ -551,6 +551,19 @@ pub fn text_field(p: &Palette, status: text_input::Status) -> text_input::Style 
         placeholder: p.text_tertiary,
         value: p.text_primary,
         selection: Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.35),
+    }
+}
+
+/// Slim rounded progress bar used for per-song download progress rows.
+pub fn download_progress_bar(p: &Palette) -> progress_bar::Style {
+    progress_bar::Style {
+        background: Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14)),
+        bar: Background::Color(p.accent),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: RADIUS_PILL.into(),
+        },
     }
 }
 

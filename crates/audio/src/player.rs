@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -50,8 +50,8 @@ pub enum PlaybackCommand {
     Shutdown,
 }
 
-/// Lock-free telemetry snapshot published by the playback thread.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Point-in-time telemetry snapshot published by the playback thread.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackSnapshot {
     pub state: PlaybackState,
     pub position_ms: u64,
@@ -64,6 +64,10 @@ pub struct PlaybackSnapshot {
     pub output_sample_rate: u32,
     pub channels: u8,
     pub bit_matched: bool,
+    /// Monotonic count of naturally completed tracks (EOF reached and drained).
+    pub completed_count: u64,
+    /// Human-readable error from the most recent load/decode/output failure.
+    pub last_error: Option<String>,
 }
 
 struct SharedState {
@@ -75,6 +79,9 @@ struct SharedState {
     output_sample_rate: AtomicU32,
     channels: AtomicU8,
     finished: AtomicBool,
+    completed_count: AtomicU64,
+    hardware_active: AtomicBool,
+    last_error: Mutex<Option<String>>,
     ring_metrics: PcmRingMetrics,
 }
 
@@ -89,6 +96,9 @@ impl SharedState {
             output_sample_rate: AtomicU32::new(48_000),
             channels: AtomicU8::new(2),
             finished: AtomicBool::new(false),
+            completed_count: AtomicU64::new(0),
+            hardware_active: AtomicBool::new(false),
+            last_error: Mutex::new(None),
             ring_metrics,
         }
     }
@@ -102,6 +112,29 @@ impl SharedState {
         self.state.store(code, Ordering::Relaxed);
     }
 
+    fn set_error(&self, message: impl Into<String>) {
+        let mut slot = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(message.into());
+    }
+
+    fn clear_error(&self) {
+        let mut slot = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = None;
+    }
+
+    fn error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     fn snapshot(&self) -> PlaybackSnapshot {
         let state = match self.state.load(Ordering::Relaxed) {
             STATE_PLAYING => PlaybackState::Playing,
@@ -110,18 +143,25 @@ impl SharedState {
         };
         let src_sr = self.source_sample_rate.load(Ordering::Relaxed);
         let out_sr = self.output_sample_rate.load(Ordering::Relaxed);
+        // Load the completion counter before `finished`: the worker publishes
+        // `finished = true` before incrementing the counter, so observing a new
+        // count guarantees the matching `finished` flag is visible too.
+        let completed_count = self.completed_count.load(Ordering::Acquire);
+        let finished = self.finished.load(Ordering::Acquire);
         PlaybackSnapshot {
             state,
             position_ms: self.position_ms.load(Ordering::Relaxed),
             duration_ms: self.duration_ms.load(Ordering::Relaxed),
             volume: f32::from_bits(self.volume_bits.load(Ordering::Relaxed)),
             underruns: self.ring_metrics.underruns(),
-            finished: self.finished.load(Ordering::Relaxed),
-            hardware_audio: cfg!(feature = "hardware-audio"),
+            finished,
+            hardware_audio: self.hardware_active.load(Ordering::Relaxed),
             source_sample_rate: src_sr,
             output_sample_rate: out_sr,
             channels: self.channels.load(Ordering::Relaxed),
             bit_matched: src_sr > 0 && src_sr == out_sr,
+            completed_count,
+            last_error: self.error(),
         }
     }
 }
@@ -173,7 +213,12 @@ impl PlaybackThread {
         self.send(PlaybackCommand::LoadAndPlay(path.into()))
     }
 
-    /// Returns a lock-free point-in-time snapshot of playback state and telemetry.
+    /// Clears any previously published playback error before a new attempt.
+    pub fn clear_error(&self) {
+        self.shared.clear_error();
+    }
+
+    /// Returns a point-in-time snapshot of playback state and telemetry.
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.shared.snapshot()
     }
@@ -193,6 +238,80 @@ impl Drop for PlaybackThread {
     }
 }
 
+/// Returns the sample rate and interleaved channel count used by the playback
+/// pipeline. Hardware playback always matches the output device; headless
+/// playback mirrors the source stream for a faithful end-to-end test path.
+fn playback_target(
+    output_sample_rate: u32,
+    output_channels: usize,
+    source_sample_rate: u32,
+    source_channels: usize,
+) -> (u32, usize) {
+    if cfg!(feature = "hardware-audio") {
+        (output_sample_rate.max(1), output_channels.max(1))
+    } else {
+        (source_sample_rate.max(1), source_channels.max(1))
+    }
+}
+
+/// Converts frame-aligned interleaved PCM between channel layouts.
+///
+/// Mono is duplicated to all output channels, stereo downmixed from mono by
+/// averaging, multi-channel streams are truncated or repeated cyclically to
+/// match the device layout, and incomplete trailing frames are dropped.
+fn convert_channels(
+    input: &[f32],
+    source_channels: usize,
+    target_channels: usize,
+    output: &mut Vec<f32>,
+) {
+    output.clear();
+    let src = source_channels.max(1);
+    let dst = target_channels.max(1);
+    let frames = input.len() / src;
+    if frames == 0 {
+        return;
+    }
+    let frame_samples = &input[..frames * src];
+    output.reserve(frames * dst);
+
+    if src == dst {
+        output.extend_from_slice(frame_samples);
+        return;
+    }
+
+    for frame in frame_samples.chunks_exact(src) {
+        if dst == 1 {
+            let sum: f32 = frame.iter().sum();
+            output.push(sum / src as f32);
+        } else if src == 1 {
+            for _ in 0..dst {
+                output.push(frame[0]);
+            }
+        } else {
+            for channel in 0..dst {
+                output.push(frame[channel % src]);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "hardware-audio")]
+const FLUSH_WAIT_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Requests a lock-free consumer flush and optionally waits for acknowledgement
+/// so fresh PCM is not discarded together with stale pre-flush samples.
+#[cfg(feature = "hardware-audio")]
+fn flush_output(out: &CpalAudioOutput, wait: bool) {
+    let epoch = out.request_flush();
+    if wait && !out.wait_for_flush(epoch, FLUSH_WAIT_TIMEOUT) {
+        tracing::warn!(
+            epoch,
+            "audio output did not acknowledge flush before timeout"
+        );
+    }
+}
+
 fn worker_loop(
     rx: Receiver<PlaybackCommand>,
     mut producer: crate::ring::PcmRingProducer,
@@ -205,11 +324,22 @@ fn worker_loop(
         consumer,
         f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)),
     ) {
-        Ok(out) => Some(out),
+        Ok(out) => {
+            shared.hardware_active.store(true, Ordering::Relaxed);
+            Some(out)
+        }
         Err(err) => {
-            tracing::warn!(error = %err, "hardware audio unavailable; falling back to stopped");
+            tracing::error!(error = %err, "hardware audio unavailable");
+            shared.set_error(format!("Hardware audio unavailable: {err}"));
             None
         }
+    };
+
+    #[cfg(feature = "hardware-audio")]
+    let mut hardware_error: Option<String> = if output.is_none() {
+        shared.error()
+    } else {
+        None
     };
 
     #[cfg(feature = "hardware-audio")]
@@ -225,7 +355,9 @@ fn worker_loop(
         .store(output_sample_rate, Ordering::Relaxed);
 
     let mut decoder: Option<SymphoniaDecoder> = None;
+    let mut decoder_eof = false;
     let mut decode_buf = vec![0.0f32; DECODE_CHUNK_SAMPLES];
+    let mut channel_buf = Vec::<f32>::with_capacity(DECODE_CHUNK_SAMPLES * 2);
     let mut resampled_buf = Vec::<f32>::with_capacity(DECODE_CHUNK_SAMPLES * 2);
     let mut resampler =
         HermiteResampler::new(output_sample_rate, output_sample_rate, output_channels);
@@ -234,14 +366,32 @@ fn worker_loop(
     let mut samples_pushed_since_seek = 0u64;
     let mut base_position_ms = 0u64;
     let mut sample_rate = output_sample_rate;
-    let mut channels = output_channels;
+    let mut source_channels = output_channels;
+    let mut playback_channels = output_channels;
 
     #[cfg(not(feature = "hardware-audio"))]
     let mut drain_buf = vec![0.0f32; DECODE_CHUNK_SAMPLES];
 
     loop {
+        #[cfg(feature = "hardware-audio")]
+        if let Some(err) = output.as_ref().and_then(CpalAudioOutput::take_stream_error) {
+            tracing::error!(error = %err, "cpal output stream failed");
+            let message = format!("Audio output error: {err}");
+            hardware_error = Some(message.clone());
+            shared.hardware_active.store(false, Ordering::Relaxed);
+            shared.set_error(message);
+            decoder = None;
+            decoder_eof = false;
+            pending_start = 0;
+            pending_len = 0;
+            shared.finished.store(false, Ordering::Relaxed);
+            shared.set_state(PlaybackState::Stopped);
+            output = None;
+        }
+
         let is_playing = shared.state.load(Ordering::Relaxed) == STATE_PLAYING;
-        let cmd_opt = if is_playing && decoder.is_some() {
+        let active = decoder.is_some() || decoder_eof;
+        let cmd_opt = if is_playing && active {
             match rx.try_recv() {
                 Ok(cmd) => Some(cmd),
                 Err(TryRecvError::Empty) => None,
@@ -282,51 +432,97 @@ fn worker_loop(
             }
 
             match cmd {
-                PlaybackCommand::LoadAndPlay(path) => match SymphoniaDecoder::open(&path) {
-                    Ok(dec) => {
-                        let info = dec.info();
-                        sample_rate = info.sample_rate.max(1);
-                        channels = info.channels.max(1);
-                        let target_sr = if cfg!(feature = "hardware-audio") {
-                            output_sample_rate
-                        } else {
-                            sample_rate
-                        };
-                        resampler.reset(sample_rate, target_sr, channels);
-                        shared
-                            .source_sample_rate
-                            .store(sample_rate, Ordering::Relaxed);
-                        shared
-                            .channels
-                            .store(channels.min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                        shared
-                            .duration_ms
-                            .store(info.duration_ms.unwrap_or(0), Ordering::Relaxed);
-                        shared.position_ms.store(0, Ordering::Relaxed);
-                        shared.finished.store(false, Ordering::Relaxed);
-                        shared.ring_metrics.reset();
+                PlaybackCommand::LoadAndPlay(path) => {
+                    shared.clear_error();
+                    #[cfg(feature = "hardware-audio")]
+                    if output.is_none() {
+                        let message = hardware_error
+                            .clone()
+                            .unwrap_or_else(|| "Hardware audio output is unavailable.".to_string());
+                        shared.set_error(message);
+                        decoder = None;
+                        decoder_eof = false;
                         pending_start = 0;
                         pending_len = 0;
                         samples_pushed_since_seek = 0;
                         base_position_ms = 0;
-                        decoder = Some(dec);
-                        shared.set_state(PlaybackState::Playing);
-                        #[cfg(feature = "hardware-audio")]
-                        if let Some(out) = &mut output {
-                            out.request_flush();
-                            out.set_paused(false);
-                        }
-                        #[cfg(not(feature = "hardware-audio"))]
-                        {
-                            let _ = consumer.discard_all();
-                        }
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, path = %path.display(), "failed to open audio track");
-                        decoder = None;
+                        shared.position_ms.store(0, Ordering::Relaxed);
+                        shared.finished.store(false, Ordering::Relaxed);
                         shared.set_state(PlaybackState::Stopped);
+                        continue;
                     }
-                },
+
+                    match SymphoniaDecoder::open(&path) {
+                        Ok(dec) => {
+                            let info = dec.info();
+                            sample_rate = info.sample_rate.max(1);
+                            source_channels = info.channels.max(1);
+                            let (target_rate, target_channels) = playback_target(
+                                output_sample_rate,
+                                output_channels,
+                                sample_rate,
+                                source_channels,
+                            );
+                            playback_channels = target_channels;
+                            resampler.reset(sample_rate, target_rate, playback_channels);
+                            // Keep decode chunks frame-aligned for arbitrary channel counts.
+                            let aligned_len =
+                                (DECODE_CHUNK_SAMPLES / source_channels).max(1) * source_channels;
+                            decode_buf.resize(aligned_len, 0.0);
+                            shared
+                                .source_sample_rate
+                                .store(sample_rate, Ordering::Relaxed);
+                            shared.channels.store(
+                                source_channels.min(u8::MAX as usize) as u8,
+                                Ordering::Relaxed,
+                            );
+                            shared
+                                .duration_ms
+                                .store(info.duration_ms.unwrap_or(0), Ordering::Relaxed);
+                            shared.position_ms.store(0, Ordering::Relaxed);
+                            shared.finished.store(false, Ordering::Relaxed);
+                            shared.ring_metrics.reset();
+                            pending_start = 0;
+                            pending_len = 0;
+                            samples_pushed_since_seek = 0;
+                            base_position_ms = 0;
+                            decoder = Some(dec);
+                            decoder_eof = false;
+                            shared.set_state(PlaybackState::Playing);
+                            #[cfg(feature = "hardware-audio")]
+                            if let Some(out) = &mut output {
+                                flush_output(out, true);
+                                out.set_paused(false);
+                            }
+                            #[cfg(not(feature = "hardware-audio"))]
+                            {
+                                let _ = consumer.discard_all();
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, path = %path.display(), "failed to open audio track");
+                            shared.set_error(format!("Could not play track: {err}"));
+                            decoder = None;
+                            decoder_eof = false;
+                            pending_start = 0;
+                            pending_len = 0;
+                            samples_pushed_since_seek = 0;
+                            base_position_ms = 0;
+                            shared.position_ms.store(0, Ordering::Relaxed);
+                            shared.finished.store(false, Ordering::Relaxed);
+                            shared.set_state(PlaybackState::Stopped);
+                            #[cfg(feature = "hardware-audio")]
+                            if let Some(out) = &mut output {
+                                out.set_paused(true);
+                                flush_output(out, false);
+                            }
+                            #[cfg(not(feature = "hardware-audio"))]
+                            {
+                                let _ = consumer.discard_all();
+                            }
+                        }
+                    }
+                }
                 PlaybackCommand::Pause => {
                     if shared.state.load(Ordering::Relaxed) == STATE_PLAYING {
                         shared.set_state(PlaybackState::Paused);
@@ -337,17 +533,12 @@ fn worker_loop(
                     }
                 }
                 PlaybackCommand::Resume => {
-                    if decoder.is_some() {
+                    if decoder.is_some() || decoder_eof {
                         shared.finished.store(false, Ordering::Relaxed);
                         shared.set_state(PlaybackState::Playing);
                         #[cfg(feature = "hardware-audio")]
                         if let Some(out) = &mut output {
-                            out.request_flush();
                             out.set_paused(false);
-                        }
-                        #[cfg(not(feature = "hardware-audio"))]
-                        {
-                            let _ = consumer.discard_all();
                         }
                     }
                 }
@@ -356,21 +547,23 @@ fn worker_loop(
                         if let Err(err) = dec.seek_ms(pos_ms) {
                             tracing::warn!(error = %err, pos_ms, "seek failed");
                         } else {
-                            let target_sr = if cfg!(feature = "hardware-audio") {
-                                output_sample_rate
-                            } else {
-                                sample_rate
-                            };
-                            resampler.reset(sample_rate, target_sr, channels);
+                            let (target_rate, _) = playback_target(
+                                output_sample_rate,
+                                output_channels,
+                                sample_rate,
+                                source_channels,
+                            );
+                            resampler.reset(sample_rate, target_rate, playback_channels);
                             pending_start = 0;
                             pending_len = 0;
                             samples_pushed_since_seek = 0;
                             base_position_ms = pos_ms;
+                            decoder_eof = false;
                             shared.position_ms.store(pos_ms, Ordering::Relaxed);
                             shared.finished.store(false, Ordering::Relaxed);
                             #[cfg(feature = "hardware-audio")]
                             if let Some(out) = &mut output {
-                                out.request_flush();
+                                flush_output(out, true);
                             }
                             #[cfg(not(feature = "hardware-audio"))]
                             {
@@ -395,6 +588,7 @@ fn worker_loop(
                 }
                 PlaybackCommand::Stop => {
                     decoder = None;
+                    decoder_eof = false;
                     pending_start = 0;
                     pending_len = 0;
                     samples_pushed_since_seek = 0;
@@ -405,7 +599,7 @@ fn worker_loop(
                     #[cfg(feature = "hardware-audio")]
                     if let Some(out) = &mut output {
                         out.set_paused(true);
-                        out.request_flush();
+                        flush_output(out, false);
                     }
                     #[cfg(not(feature = "hardware-audio"))]
                     {
@@ -417,42 +611,87 @@ fn worker_loop(
             continue;
         }
 
-        // Decode, resample (if needed), and push PCM into the lock-free ring buffer.
+        // Decode, convert channels, resample (if needed), and push PCM into the ring.
+        if decoder_eof {
+            // Let the output callback consume the buffered tail before ending.
+            if producer.occupied_len() == 0 {
+                let duration = shared.duration_ms.load(Ordering::Relaxed);
+                if duration > 0 {
+                    shared.position_ms.store(duration, Ordering::Relaxed);
+                }
+                shared.finished.store(true, Ordering::Release);
+                shared.completed_count.fetch_add(1, Ordering::Release);
+                shared.set_state(PlaybackState::Stopped);
+                decoder = None;
+                decoder_eof = false;
+                pending_start = 0;
+                pending_len = 0;
+                #[cfg(feature = "hardware-audio")]
+                if let Some(out) = &output {
+                    out.set_paused(true);
+                }
+                continue;
+            }
+            #[cfg(not(feature = "hardware-audio"))]
+            {
+                let _ = consumer.pop_slice(&mut drain_buf);
+                thread::sleep(Duration::from_millis(5));
+            }
+            #[cfg(feature = "hardware-audio")]
+            {
+                thread::sleep(Duration::from_millis(4));
+            }
+            continue;
+        }
+
         if pending_start < pending_len {
-            let written = producer.push_slice(&resampled_buf[pending_start..pending_len]);
-            pending_start += written;
-            samples_pushed_since_seek += written as u64;
+            if producer.vacant_len() > 0 {
+                let written = producer.push_slice(&resampled_buf[pending_start..pending_len]);
+                pending_start += written;
+                samples_pushed_since_seek += written as u64;
+            }
         } else if let Some(dec) = &mut decoder {
             match dec.read_samples(&mut decode_buf) {
                 Ok(0) => {
-                    shared.finished.store(true, Ordering::Relaxed);
+                    decoder_eof = true;
+                }
+                Ok(n) => {
+                    let aligned = n - (n % source_channels.max(1));
+                    if aligned > 0 {
+                        convert_channels(
+                            &decode_buf[..aligned],
+                            source_channels,
+                            playback_channels,
+                            &mut channel_buf,
+                        );
+                        resampler.process(&channel_buf, &mut resampled_buf);
+                        pending_start = 0;
+                        pending_len = resampled_buf.len();
+                        if producer.vacant_len() > 0 {
+                            let written = producer.push_slice(&resampled_buf[..pending_len]);
+                            pending_start += written;
+                            samples_pushed_since_seek += written as u64;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "audio decode error");
+                    shared.set_error(format!("Audio decode failed: {err}"));
+                    shared.finished.store(false, Ordering::Relaxed);
                     shared.set_state(PlaybackState::Stopped);
                     decoder = None;
+                    decoder_eof = false;
+                    pending_start = 0;
+                    pending_len = 0;
                     #[cfg(feature = "hardware-audio")]
                     if let Some(out) = &mut output {
                         out.set_paused(true);
-                        out.request_flush();
+                        flush_output(out, false);
                     }
                     #[cfg(not(feature = "hardware-audio"))]
                     {
                         let _ = consumer.discard_all();
                     }
-                    continue;
-                }
-                Ok(n) => {
-                    // Resample via 4-point cubic Hermite when track rate != DAC rate.
-                    // Volume smoothing & click-free fades run inside CpalAudioOutput callback.
-                    resampler.process(&decode_buf[..n], &mut resampled_buf);
-                    pending_start = 0;
-                    pending_len = resampled_buf.len();
-                    let written = producer.push_slice(&resampled_buf[..pending_len]);
-                    pending_start += written;
-                    samples_pushed_since_seek += written as u64;
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "audio decode error");
-                    shared.set_state(PlaybackState::Stopped);
-                    decoder = None;
                     continue;
                 }
             }
@@ -463,8 +702,8 @@ fn worker_loop(
         } else {
             sample_rate
         };
-        let frames = samples_pushed_since_seek / channels as u64;
-        let elapsed_ms = frames.saturating_mul(1000) / u64::from(active_rate);
+        let frames = samples_pushed_since_seek / playback_channels.max(1) as u64;
+        let elapsed_ms = frames.saturating_mul(1000) / u64::from(active_rate.max(1));
         shared.position_ms.store(
             base_position_ms.saturating_add(elapsed_ms),
             Ordering::Relaxed,
@@ -524,6 +763,23 @@ mod tests {
     }
 
     #[test]
+    fn channel_conversion_handles_mono_stereo_and_identity() {
+        let mut out = Vec::new();
+
+        convert_channels(&[0.25, -0.5, 0.75, 1.0], 2, 2, &mut out);
+        assert_eq!(out, vec![0.25, -0.5, 0.75, 1.0]);
+
+        convert_channels(&[0.5, -0.5], 1, 2, &mut out);
+        assert_eq!(out, vec![0.5, 0.5, -0.5, -0.5]);
+
+        convert_channels(&[1.0, -1.0, 0.5, 0.25], 2, 1, &mut out);
+        assert_eq!(out, vec![0.0, 0.375]);
+
+        convert_channels(&[0.1, 0.2, 0.3, 0.4], 4, 2, &mut out);
+        assert_eq!(out, vec![0.1, 0.2]);
+    }
+
+    #[test]
     fn playback_thread_streams_seeks_pauses_and_stops() {
         let tmp = std::env::temp_dir().join("rustune_player_thread_test.wav");
         write_test_wav(&tmp, 44_100, 44_100); // 1 second
@@ -554,5 +810,57 @@ mod tests {
         assert_eq!(player.snapshot().position_ms, 0);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn playback_finishes_after_draining_tail() {
+        let tmp = std::env::temp_dir().join("rustune_player_eof_test.wav");
+        write_test_wav(&tmp, 8_000, 640); // 80ms
+
+        let player = PlaybackThread::spawn().expect("spawn player thread");
+        player.play_file(&tmp).unwrap();
+
+        let mut finished = false;
+        for _ in 0..200 {
+            thread::sleep(Duration::from_millis(10));
+            let snap = player.snapshot();
+            if snap.finished {
+                assert_eq!(snap.state, PlaybackState::Stopped);
+                assert!(snap.position_ms >= 80);
+                finished = true;
+                break;
+            }
+        }
+        assert!(
+            finished,
+            "playback should finish after draining buffered tail"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn missing_file_surfaces_error_in_snapshot() {
+        let player = PlaybackThread::spawn().expect("spawn player thread");
+        player
+            .play_file(std::env::temp_dir().join("rustune_missing_audio_file.flac"))
+            .unwrap();
+
+        let mut last_error = None;
+        for _ in 0..200 {
+            thread::sleep(Duration::from_millis(10));
+            let snap = player.snapshot();
+            if let Some(err) = snap.last_error {
+                assert_eq!(snap.state, PlaybackState::Stopped);
+                last_error = Some(err);
+                break;
+            }
+        }
+        let err = last_error.expect("missing file should publish an error");
+        assert!(
+            err.contains("Hardware audio") || err.contains("Could not play track"),
+            "unexpected error: {err}"
+        );
+        assert!(!player.snapshot().finished);
     }
 }

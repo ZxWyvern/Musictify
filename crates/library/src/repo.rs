@@ -478,7 +478,7 @@ fn upsert_track_tx(tx: &Connection, track: &Track) -> Result<(), rusqlite::Error
     Ok(())
 }
 
-fn row_to_track(row: &rusqlite::Row<'_>) -> Result<Track, rusqlite::Error> {
+pub(crate) fn row_to_track(row: &rusqlite::Row<'_>) -> Result<Track, rusqlite::Error> {
     let duration_ms: i64 = row.get(5)?;
     let file_size_bytes: i64 = row.get(6)?;
     Ok(Track {

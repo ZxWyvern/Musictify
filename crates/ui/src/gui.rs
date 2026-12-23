@@ -1,7 +1,7 @@
 //! Native Iced 0.14 desktop GUI shell for Rustune.
 //!
 //! Four-region layout matching the Spotify desktop reference:
-//! - Top global bar (logo, Home button, pill search bar, quick toggles)
+//! - Top global bar (brand, Home button, pill search bar, quick toggles)
 //! - Left "Your Library" panel with filter chips and cover tiles
 //! - Center main stage with subtle top ambient wash, quick-pick tiles,
 //!   featured track card, and horizontal shelf
@@ -9,13 +9,13 @@
 //! - Flush bottom player bar with icon transport and slim seek/volume bars
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, mouse_area, row, rule, scrollable, slider, text, text_input, Column,
-    Row, Space,
+    button, column, container, mouse_area, progress_bar, row, rule, scrollable, slider, text,
+    text_input, Column, Row, Space,
 };
 use iced::{
     event, mouse, window, Alignment, Color, Element, Length, Padding, Subscription, Task, Theme,
@@ -28,7 +28,9 @@ use rustune_stats::{compute_summary, is_valid_scrobble, smart_shuffle, SmartShuf
 
 use crate::hot_reload::{Palette, ReloadOutcome, ThemeWatcher, DEFAULT_THEME_FILE};
 use crate::icons;
+use crate::import_progress::{ImportItemProgress, ImportItemState, ImportProgressHandle};
 use crate::importer::{self, ImportReport, SidecarReport, DEFAULT_DOWNLOAD_DIR};
+use crate::settings::{self, AppSettings, DEFAULT_SETTINGS_FILE};
 use crate::style;
 use crate::theme::parse_hex_rgb;
 
@@ -93,6 +95,7 @@ pub enum Message {
     InstallOrUpdateYtDlp,
     SidecarFinished(Result<SidecarReport, String>),
     StartImport,
+    ImportProgressTick,
     ImportFinished(Result<ImportReport, String>),
     PlaylistNameChanged(String),
     CreatePlaylist,
@@ -148,6 +151,12 @@ pub struct RustuneApp {
     is_updating_yt_dlp: bool,
     is_importing: bool,
     import_log: Vec<String>,
+    import_progress: Option<ImportProgressHandle>,
+    import_items: Vec<ImportItemProgress>,
+    library_roots: Vec<String>,
+    last_playback_error: Option<String>,
+    last_completed_count: u64,
+    playback_watch_ticks: u8,
     status_message: String,
     url_validation_status: Option<(bool, String)>,
 }
@@ -171,6 +180,12 @@ impl RustuneApp {
             ),
         };
 
+        let app_settings = settings::load(Path::new(DEFAULT_SETTINGS_FILE));
+        let known_roots = settings::collect_roots(&app_settings);
+        if let Err(err) = db.reconcile_library_paths(&known_roots) {
+            tracing::warn!(error = %err, "could not reconcile library paths");
+        }
+
         let tracks: Vec<Track> = db
             .list_tracks(0, 500)
             .unwrap_or_default()
@@ -183,6 +198,12 @@ impl RustuneApp {
         let player = PlaybackThread::spawn().expect("audio worker thread should spawn");
         let _ = player.send(PlaybackCommand::SetVolume(0.75));
 
+        let offline_label = if app_settings.offline_strict {
+            "on"
+        } else {
+            "off"
+        };
+
         let mut theme_watcher = ThemeWatcher::new(DEFAULT_THEME_FILE);
         let (palette, status_message) = match theme_watcher.poll() {
             ReloadOutcome::Updated(loaded) => (
@@ -192,7 +213,7 @@ impl RustuneApp {
             ReloadOutcome::Error(err) => (Palette::default(), format!("{err} ({storage_label}).")),
             ReloadOutcome::Unchanged => (
                 Palette::default(),
-                format!("Ready ({storage_label}). Offline strict is on."),
+                format!("Ready ({storage_label}). Offline strict is {offline_label}."),
             ),
         };
 
@@ -220,24 +241,36 @@ impl RustuneApp {
             show_queue: true,
             dragging_queue_idx: None,
             drag_hover_queue_idx: None,
-            offline_strict: true,
+            offline_strict: app_settings.offline_strict,
             performance_mode: false,
-            consent_accepted: false,
+            consent_accepted: app_settings.consent_accepted,
             repeat_mode: RepeatMode::Off,
             seek_secs: 0.0,
             volume: 0.75,
             prev_volume: 0.75,
             search_query: String::new(),
-            scan_root: String::new(),
+            scan_root: app_settings
+                .library_roots
+                .last()
+                .cloned()
+                .unwrap_or_default(),
             playlist_name_input: String::new(),
             url_input: String::new(),
             import_playlist_name: String::new(),
-            import_output_dir: DEFAULT_DOWNLOAD_DIR.to_string(),
+            import_output_dir: app_settings.download_dir,
             yt_dlp_path,
             yt_dlp_version,
             is_updating_yt_dlp: false,
             is_importing: false,
             import_log: Vec::new(),
+            import_progress: None,
+            import_items: Vec::new(),
+            library_roots: app_settings.library_roots,
+            last_playback_error: None,
+            last_completed_count: 0,
+            // Poll briefly at startup so hardware-audio initialization errors
+            // are surfaced even before the first play command.
+            playback_watch_ticks: 40,
             status_message,
             url_validation_status: None,
         }
@@ -254,6 +287,66 @@ impl RustuneApp {
         Theme::Dark
     }
 
+    fn settings_snapshot(&self) -> AppSettings {
+        let download_dir = self.import_output_dir.trim();
+        AppSettings {
+            library_roots: self.library_roots.clone(),
+            download_dir: if download_dir.is_empty() {
+                DEFAULT_DOWNLOAD_DIR.to_string()
+            } else {
+                download_dir.to_string()
+            },
+            offline_strict: self.offline_strict,
+            consent_accepted: self.consent_accepted,
+        }
+    }
+
+    fn persist_settings(&self) {
+        if let Err(err) =
+            settings::save(Path::new(DEFAULT_SETTINGS_FILE), &self.settings_snapshot())
+        {
+            tracing::warn!(error = %err, path = DEFAULT_SETTINGS_FILE, "could not persist settings");
+        }
+    }
+
+    fn remember_library_root(&mut self, root: &Path) {
+        let normalized = settings::normalize_root(root);
+        let text = normalized.to_string_lossy().into_owned();
+        if !self.library_roots.iter().any(|existing| existing == &text) {
+            self.library_roots.push(text);
+        }
+    }
+
+    fn resolve_track_path(&self, file_path: &str) -> Option<PathBuf> {
+        let roots = settings::collect_roots(&self.settings_snapshot());
+        settings::resolve_track_path(file_path, &roots)
+    }
+
+    fn play_track_file(&mut self, file_path: &str, title: &str) -> bool {
+        let Some(resolved) = self.resolve_track_path(file_path) else {
+            let message = format!("Could not find audio file for \"{title}\": {file_path}");
+            tracing::warn!(file_path, title, "track file missing on disk");
+            self.last_playback_error = Some(message.clone());
+            self.status_message = message;
+            return false;
+        };
+
+        self.last_playback_error = None;
+        self.playback_watch_ticks = 40;
+        self.last_completed_count = self.player.snapshot().completed_count;
+        self.player.clear_error();
+        match self.player.play_file(&resolved) {
+            Ok(()) => true,
+            Err(err) => {
+                let message = format!("Could not start playback: {err}");
+                tracing::error!(error = %err, path = %resolved.display(), "failed to start playback");
+                self.last_playback_error = Some(message.clone());
+                self.status_message = message;
+                false
+            }
+        }
+    }
+
     /// Polls live playback progress (250ms) and optionally `rustune_theme.json` (500ms).
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::new();
@@ -262,8 +355,13 @@ impl RustuneApp {
                 iced::time::every(Duration::from_millis(500)).map(|_| Message::HotReloadTick),
             );
         }
-        if self.player.state() == PlaybackState::Playing {
+        if self.player.state() != PlaybackState::Stopped || self.playback_watch_ticks > 0 {
             subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Message::PlaybackTick));
+        }
+        if self.is_importing {
+            subs.push(
+                iced::time::every(Duration::from_millis(150)).map(|_| Message::ImportProgressTick),
+            );
         }
         if self.dragging_queue_idx.is_some() {
             subs.push(event::listen_with(|ev, _, _| match ev {
@@ -324,6 +422,7 @@ impl RustuneApp {
                 } else {
                     "Offline strict disabled. Link validation is available.".to_string()
                 };
+                self.persist_settings();
             }
             Message::TogglePerformanceMode => {
                 self.performance_mode = !self.performance_mode;
@@ -371,9 +470,36 @@ impl RustuneApp {
             Message::PlaybackTick => {
                 let snap = self.player.snapshot();
                 self.seek_secs = snap.position_ms as f32 / 1000.0;
-                if snap.finished {
-                    self.record_active_play_event(true);
-                    self.advance_track(true);
+                if snap.state != PlaybackState::Stopped {
+                    // Keep polling briefly after a stop so a runtime output or
+                    // decode error is still observed even if the UI updates in
+                    // between ticks.
+                    self.playback_watch_ticks = 8;
+                } else if self.playback_watch_ticks > 0 && snap.last_error.is_none() {
+                    self.playback_watch_ticks = self.playback_watch_ticks.saturating_sub(1);
+                }
+                if let Some(err) = snap.last_error.clone() {
+                    if self.last_playback_error.as_deref() != Some(err.as_str()) {
+                        self.last_playback_error = Some(err.clone());
+                        self.status_message = err;
+                        self.active_started_at_ms = None;
+                    }
+                    self.playback_watch_ticks = 0;
+                }
+                if snap.completed_count != self.last_completed_count {
+                    self.last_completed_count = snap.completed_count;
+                    // A manual play/next/previous may have already consumed the
+                    // completion before this tick; only auto-advance when the
+                    // worker is still parked at natural EOF.
+                    if snap.finished {
+                        self.record_active_play_event(true);
+                        self.advance_track(true);
+                    }
+                }
+            }
+            Message::ImportProgressTick => {
+                if let Some(handle) = &self.import_progress {
+                    self.import_items = handle.snapshot();
                 }
             }
             Message::ToggleQueue => {
@@ -433,15 +559,22 @@ impl RustuneApp {
             Message::AcceptConsent => {
                 self.consent_accepted = true;
                 self.status_message = "Personal archiving notice accepted.".to_string();
+                self.persist_settings();
             }
             Message::PlayTrack(index) => {
+                let Some((file_path, title, artist)) = self
+                    .tracks
+                    .get(index)
+                    .map(|t| (t.file_path.clone(), t.title.clone(), t.artist.clone()))
+                else {
+                    return Task::none();
+                };
                 self.record_active_play_event(false);
-                if let Some(track) = self.tracks.get(index) {
-                    self.current_index = Some(index);
-                    self.seek_secs = 0.0;
+                self.current_index = Some(index);
+                self.seek_secs = 0.0;
+                if self.play_track_file(&file_path, &title) {
                     self.active_started_at_ms = Some(now_epoch_ms());
-                    let _ = self.player.play_file(&track.file_path);
-                    self.status_message = format!("Playing {} by {}", track.title, track.artist);
+                    self.status_message = format!("Playing {title} by {artist}");
                 }
             }
             Message::TogglePlayPause => {
@@ -451,12 +584,16 @@ impl RustuneApp {
                     self.status_message = "Paused.".to_string();
                 } else if let Some(track) = self.current_track().cloned() {
                     if state == PlaybackState::Stopped {
-                        self.active_started_at_ms = Some(now_epoch_ms());
-                        let _ = self.player.play_file(&track.file_path);
+                        if self.play_track_file(&track.file_path, &track.title) {
+                            self.active_started_at_ms = Some(now_epoch_ms());
+                            self.status_message =
+                                format!("Playing {} by {}", track.title, track.artist);
+                        }
                     } else {
                         let _ = self.player.send(PlaybackCommand::Resume);
+                        self.status_message =
+                            format!("Playing {} by {}", track.title, track.artist);
                     }
-                    self.status_message = format!("Playing {} by {}", track.title, track.artist);
                 }
             }
             Message::NextTrack => {
@@ -473,11 +610,15 @@ impl RustuneApp {
                     };
                     self.current_index = Some(prev);
                     self.seek_secs = 0.0;
-                    if let Some(track) = self.tracks.get(prev) {
-                        self.active_started_at_ms = Some(now_epoch_ms());
-                        let _ = self.player.play_file(&track.file_path);
-                        self.status_message =
-                            format!("Playing {} by {}", track.title, track.artist);
+                    if let Some((file_path, title, artist)) = self
+                        .tracks
+                        .get(prev)
+                        .map(|t| (t.file_path.clone(), t.title.clone(), t.artist.clone()))
+                    {
+                        if self.play_track_file(&file_path, &title) {
+                            self.active_started_at_ms = Some(now_epoch_ms());
+                            self.status_message = format!("Playing {title} by {artist}");
+                        }
                     }
                 }
             }
@@ -533,13 +674,16 @@ impl RustuneApp {
                 self.scan_root = path;
             }
             Message::RunScan => {
-                let path = PathBuf::from(self.scan_root.trim());
                 if self.scan_root.trim().is_empty() {
                     self.status_message =
                         "Enter a folder path to scan for audio files.".to_string();
                 } else {
+                    let path = settings::normalize_root(Path::new(self.scan_root.trim()));
                     match scan_directory(&self.db, &path) {
                         Ok(summary) => {
+                            self.scan_root = path.to_string_lossy().into_owned();
+                            self.remember_library_root(&path);
+                            self.persist_settings();
                             self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
                             self.refresh_search();
                             self.status_message = format!(
@@ -596,6 +740,9 @@ impl RustuneApp {
             }
             Message::ImportDirChanged(dir) => {
                 self.import_output_dir = dir;
+                if !self.import_output_dir.trim().is_empty() {
+                    self.persist_settings();
+                }
             }
             Message::RefreshYtDlp => {
                 self.yt_dlp_path = importer::find_yt_dlp();
@@ -709,11 +856,16 @@ impl RustuneApp {
                     self.url_validation_status = Some((false, format!("Rejected: {err}")));
                     return Task::none();
                 }
-                let out_dir = PathBuf::from(if self.import_output_dir.trim().is_empty() {
-                    DEFAULT_DOWNLOAD_DIR
-                } else {
-                    self.import_output_dir.trim()
-                });
+                let out_dir = settings::normalize_root(Path::new(
+                    if self.import_output_dir.trim().is_empty() {
+                        DEFAULT_DOWNLOAD_DIR
+                    } else {
+                        self.import_output_dir.trim()
+                    },
+                ));
+                self.import_output_dir = out_dir.to_string_lossy().into_owned();
+                self.remember_library_root(&out_dir);
+                self.persist_settings();
                 let pl_name = {
                     let trimmed = self.import_playlist_name.trim();
                     if trimmed.is_empty() {
@@ -725,6 +877,9 @@ impl RustuneApp {
                 let existing_bin = self.yt_dlp_path.clone().or_else(importer::find_yt_dlp);
                 let offline_strict = self.offline_strict;
                 let consent_accepted = self.consent_accepted;
+                let progress = ImportProgressHandle::new();
+                self.import_progress = Some(progress.clone());
+                self.import_items.clear();
                 self.is_importing = true;
                 self.status_message = if existing_bin.is_some() {
                     "Downloading from YouTube in the background...".to_string()
@@ -737,15 +892,19 @@ impl RustuneApp {
                         let res = tokio::task::spawn_blocking(move || {
                             let binary = match existing_bin {
                                 Some(path) => path,
-                                None => {
-                                    importer::install_or_update_yt_dlp(
-                                        offline_strict,
-                                        consent_accepted,
-                                    )?
-                                    .binary_path
-                                }
+                                None => match importer::install_or_update_yt_dlp(
+                                    offline_strict,
+                                    consent_accepted,
+                                ) {
+                                    Ok(report) => report.binary_path,
+                                    Err(err) => {
+                                        let msg = format!("Could not install yt-dlp: {err}");
+                                        progress.record_error(None, &msg);
+                                        return Err(err);
+                                    }
+                                },
                             };
-                            importer::run_import(binary, raw_url, out_dir, pl_name)
+                            importer::run_import(binary, raw_url, out_dir, pl_name, progress)
                         })
                         .await;
                         match res {
@@ -757,19 +916,32 @@ impl RustuneApp {
                 );
             }
             Message::ImportFinished(result) => {
+                let finished_handle = self.import_progress.take();
                 self.is_importing = false;
+                if let Some(handle) = &finished_handle {
+                    self.import_items = handle.snapshot();
+                }
                 match result {
                     Ok(report) => {
+                        self.remember_library_root(&report.output_dir);
+                        self.persist_settings();
                         let before_ids: std::collections::HashSet<String> =
                             self.tracks.iter().map(|t| t.id.clone()).collect();
                         let scan_msg = match scan_directory(&self.db, &report.output_dir) {
                             Ok(summary) => {
                                 let scanned = self.db.list_tracks(0, 500).unwrap_or_default();
                                 for mut track in scanned {
-                                    let p1 = PathBuf::from(&track.file_path);
-                                    let p2 = report.output_dir.join(&track.file_path);
-                                    if let Some(meta) = importer::take_info_json_for_audio(&p1)
-                                        .or_else(|| importer::take_info_json_for_audio(&p2))
+                                    let Some(audio_path) = settings::resolve_track_path(
+                                        &track.file_path,
+                                        std::slice::from_ref(&report.output_dir),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if !audio_path.starts_with(&report.output_dir) {
+                                        continue;
+                                    }
+                                    if let Some(meta) =
+                                        rustune_library::read_yt_dlp_sidecar_metadata(&audio_path)
                                     {
                                         if let Some(title) = meta.title {
                                             track.title = title;
@@ -828,13 +1000,26 @@ impl RustuneApp {
                         } else {
                             "Track"
                         };
-                        let line = format!("{kind} imported. {scan_msg}");
+                        let line = if report.failed > 0 {
+                            format!(
+                                "{kind} imported with {} failed ({} succeeded). {scan_msg}",
+                                report.failed, report.succeeded
+                            )
+                        } else {
+                            format!("{kind} imported. {scan_msg}")
+                        };
                         self.import_log.insert(0, line.clone());
                         self.url_validation_status = Some((true, line.clone()));
                         self.status_message = line;
                         self.url_input.clear();
                     }
                     Err(err) => {
+                        if let Some(handle) = &finished_handle {
+                            if self.import_items.is_empty() {
+                                handle.record_error(None, &err);
+                                self.import_items = handle.snapshot();
+                            }
+                        }
                         self.import_log.insert(0, err.clone());
                         self.url_validation_status = Some((false, err.clone()));
                         self.status_message = err;
@@ -997,9 +1182,10 @@ impl RustuneApp {
                     self.search_results = self.tracks.clone();
                     self.current_index = Some(0);
                     self.seek_secs = 0.0;
-                    self.active_started_at_ms = Some(now_epoch_ms());
-                    let _ = self.player.play_file(&first_path);
-                    self.status_message = format!("Playing {first_title} by {first_artist}");
+                    if self.play_track_file(&first_path, &first_title) {
+                        self.active_started_at_ms = Some(now_epoch_ms());
+                        self.status_message = format!("Playing {first_title} by {first_artist}");
+                    }
                 }
             }
             Message::PlayTrackFromPlaylist(playlist_id, index) => {
@@ -1013,9 +1199,10 @@ impl RustuneApp {
                     self.search_results = self.tracks.clone();
                     self.current_index = Some(index);
                     self.seek_secs = 0.0;
-                    self.active_started_at_ms = Some(now_epoch_ms());
-                    let _ = self.player.play_file(&path);
-                    self.status_message = format!("Playing {title} by {artist}");
+                    if self.play_track_file(&path, &title) {
+                        self.active_started_at_ms = Some(now_epoch_ms());
+                        self.status_message = format!("Playing {title} by {artist}");
+                    }
                 }
             }
         }
@@ -1057,10 +1244,15 @@ impl RustuneApp {
         if let Some(idx) = next {
             self.current_index = Some(idx);
             self.seek_secs = 0.0;
-            if let Some(track) = self.tracks.get(idx) {
-                self.active_started_at_ms = Some(now_epoch_ms());
-                let _ = self.player.play_file(&track.file_path);
-                self.status_message = format!("Playing {} by {}", track.title, track.artist);
+            if let Some((file_path, title, artist)) = self
+                .tracks
+                .get(idx)
+                .map(|t| (t.file_path.clone(), t.title.clone(), t.artist.clone()))
+            {
+                if self.play_track_file(&file_path, &title) {
+                    self.active_started_at_ms = Some(now_epoch_ms());
+                    self.status_message = format!("Playing {title} by {artist}");
+                }
             }
         } else {
             self.seek_secs = 0.0;
@@ -1160,17 +1352,10 @@ impl RustuneApp {
         let p = &self.palette;
         let home_active = self.view == View::Home;
 
-        let logo_btn = button(
-            row![
-                icons::logo(24.0, Color::WHITE),
-                text("Rustune").size(15).color(p.text_primary),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding([4, 8])
-        .style(move |_, status| style::icon_button(p, false, status))
-        .on_press(Message::Navigate(View::Home));
+        let brand_btn = button(text("Rustune").size(15).color(p.text_primary))
+            .padding([4, 8])
+            .style(move |_, status| style::icon_button(p, false, status))
+            .on_press(Message::Navigate(View::Home));
 
         let home_btn = button(icons::home(
             20.0,
@@ -1362,7 +1547,7 @@ impl RustuneApp {
         ))
         .on_press(Message::DragWindow);
 
-        row![logo_btn, drag_left, center, drag_right, right,]
+        row![brand_btn, drag_left, center, drag_right, right,]
             .padding([2, 6])
             .align_y(Alignment::Center)
             .height(Length::Fixed(46.0))
@@ -2489,6 +2674,81 @@ impl RustuneApp {
         ]
         .spacing(12);
 
+        if !self.import_items.is_empty() {
+            let done_count = self
+                .import_items
+                .iter()
+                .filter(|item| item.state == ImportItemState::Done)
+                .count();
+            let failed_count = self
+                .import_items
+                .iter()
+                .filter(|item| item.state == ImportItemState::Failed)
+                .count();
+            let header = row![
+                text("Download progress").size(14).color(p.text_primary),
+                Space::new().width(Length::Fill),
+                text(format!("{done_count} done · {failed_count} failed"))
+                    .size(11)
+                    .color(p.text_secondary),
+            ]
+            .align_y(Alignment::Center);
+            content = content.push(rule::horizontal(1).style(move |_| style::hairline_rule(p)));
+            content = content.push(header);
+
+            for item in &self.import_items {
+                let status_color = match item.state {
+                    ImportItemState::Done => style::STATUS_OK,
+                    ImportItemState::Failed => style::STATUS_ERR,
+                    ImportItemState::Downloading => p.accent,
+                };
+                let percent_label = if item.state == ImportItemState::Failed {
+                    "Failed".to_string()
+                } else {
+                    let pct = if item.state == ImportItemState::Done {
+                        100.0
+                    } else {
+                        item.percent.unwrap_or(0.0)
+                    };
+                    format!("{:.0}%", pct.clamp(0.0, 100.0))
+                };
+                let mut title_row = row![text(truncate_label(&item.title, 56))
+                    .size(13)
+                    .color(p.text_primary),]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                if let (Some(idx), Some(count)) = (item.playlist_index, item.playlist_count) {
+                    title_row = title_row.push(
+                        text(format!("{idx}/{count}"))
+                            .size(11)
+                            .color(p.text_tertiary),
+                    );
+                }
+                title_row = title_row.push(Space::new().width(Length::Fill));
+                title_row = title_row.push(text(item.state.label()).size(11).color(status_color));
+                title_row = title_row.push(text(percent_label).size(11).color(p.text_secondary));
+
+                let bar = progress_bar(0.0..=1.0, item.progress_fraction())
+                    .girth(Length::Fixed(6.0))
+                    .style(move |_| style::download_progress_bar(p));
+                let detail_color = if item.state == ImportItemState::Failed {
+                    style::STATUS_ERR
+                } else {
+                    p.text_secondary
+                };
+                let detail = text(truncate_label(&item.detail_line(), 120))
+                    .size(11)
+                    .color(detail_color);
+                let card = container(column![title_row, bar, detail].spacing(6))
+                    .width(Length::Fill)
+                    .padding([10, 12])
+                    .style(move |_| {
+                        style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.045))
+                    });
+                content = content.push(card);
+            }
+        }
+
         if !self.import_log.is_empty() {
             content = content.push(rule::horizontal(1).style(move |_| style::hairline_rule(p)));
             content = content.push(text("Recent imports").size(14).color(p.text_primary));
@@ -2652,6 +2912,19 @@ impl RustuneApp {
         let sleeve_bg = self.ambient_color();
         let muted = self.volume <= 0.001;
 
+        let mut track_info = column![
+            text(title).size(13).color(p.text_primary),
+            text(artist).size(11).color(p.text_secondary),
+        ]
+        .spacing(1);
+        if let Some(err) = &self.last_playback_error {
+            track_info = track_info.push(
+                text(truncate_label(err, 36))
+                    .size(10)
+                    .color(style::STATUS_ERR),
+            );
+        }
+
         let left = row![
             container(text(mono).size(15).color(Color::WHITE))
                 .width(Length::Fixed(48.0))
@@ -2659,11 +2932,7 @@ impl RustuneApp {
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center)
                 .style(move |_| style::cover_tile(sleeve_bg, 6.0)),
-            column![
-                text(title).size(13).color(p.text_primary),
-                text(artist).size(11).color(p.text_secondary),
-            ]
-            .spacing(2),
+            track_info,
         ]
         .spacing(12)
         .align_y(Alignment::Center)

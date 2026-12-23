@@ -7,6 +7,7 @@ pub mod db;
 pub mod error;
 pub mod m3u8;
 pub mod metadata;
+mod reconcile;
 pub mod repo;
 pub mod scanner;
 
@@ -14,7 +15,7 @@ pub use backup::{export_musicbak, import_musicbak, BackupManifest, MUSICBAK_FORM
 pub use db::{LibraryDb, Migration, MIGRATIONS};
 pub use error::LibraryError;
 pub use m3u8::{export_m3u8, match_m3u8_to_library, parse_m3u8, M3u8Entry, M3u8ImportReport};
-pub use metadata::{read_audio_metadata, AudioMetadata};
+pub use metadata::{read_audio_metadata, read_yt_dlp_sidecar_metadata, AudioMetadata};
 pub use scanner::{scan_directory, ScanSummary, SUPPORTED_EXTENSIONS};
 
 #[cfg(test)]

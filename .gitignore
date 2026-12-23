@@ -46,6 +46,7 @@ desktop.ini
 .vscode/
 .idea/
 
-# Local runtime files (theme overrides and downloaded sidecar)
+# Local runtime files (theme overrides, GUI settings, and downloaded sidecar)
 rustune_theme.json
+rustune_settings.json
 /rustune_bin/

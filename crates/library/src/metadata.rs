@@ -5,6 +5,7 @@
 //! M4A/AAC (MP4 atoms), and Opus containers. Returns [`AudioMetadata::default`]
 //! when a file has no readable tags so scanning never fails on minimal files.
 
+use std::fs;
 use std::path::Path;
 
 use lofty::config::ParseOptions;
@@ -54,6 +55,58 @@ pub fn read_audio_metadata(path: &Path) -> AudioMetadata {
     }
 
     meta
+}
+
+/// Reads metadata from a `yt-dlp` `<audio_stem>.info.json` sidecar file.
+///
+/// The sidecar is kept on disk so rescans preserve real titles/artists even
+/// when the audio container has no embedded tags. Missing or invalid sidecars
+/// are ignored.
+pub fn read_yt_dlp_sidecar_metadata(audio_path: &Path) -> Option<AudioMetadata> {
+    let stem = audio_path.file_stem()?;
+    let info_path = audio_path
+        .parent()?
+        .join(format!("{}.info.json", stem.to_string_lossy()));
+    let raw = fs::read_to_string(info_path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+
+    let title = value
+        .get("track")
+        .or_else(|| value.get("title"))
+        .and_then(|v| v.as_str())
+        .and_then(non_empty_trimmed);
+    let artist = value
+        .get("artist")
+        .or_else(|| value.get("creator"))
+        .or_else(|| value.get("uploader"))
+        .or_else(|| value.get("channel"))
+        .and_then(|v| v.as_str())
+        .and_then(non_empty_trimmed)
+        .map(|s| {
+            s.strip_suffix(" - Topic")
+                .map(str::trim)
+                .filter(|trimmed| !trimmed.is_empty())
+                .unwrap_or(&s)
+                .to_string()
+        });
+    let album = value
+        .get("album")
+        .and_then(|v| v.as_str())
+        .and_then(non_empty_trimmed);
+    let duration_ms = value
+        .get("duration")
+        .and_then(|v| v.as_f64())
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .map(|d| (d * 1000.0) as u64);
+
+    Some(AudioMetadata {
+        title,
+        artist,
+        album,
+        genre: None,
+        duration_ms,
+        has_cover_art: false,
+    })
 }
 
 fn non_empty_trimmed(val: impl AsRef<str>) -> Option<String> {
