@@ -1,0 +1,146 @@
+# Musictify Architecture
+
+This document describes the 8-crate Cargo workspace, thread isolation model, SQLite storage/FTS5/migration strategy, and library portability guarantees.
+
+See also: [CONTEXT.md](../CONTEXT.md) · [PRD v2.1](prd/PRD_v2.1.md) · [ADRs](adr/).
+
+---
+
+## 1. Eight-Crate Cargo Workspace
+
+Musictify separates pure-Rust core logic from UI and pragmatic external integrations so the core stays portable across operating systems and testable in headless CI environments.
+
+```mermaid
+flowchart TD
+    UI["musictify-ui\n(desktop shell / CLI MVP)"]
+    CORE["musictify-core\n(models, traits, errors, config)"]
+    AUDIO["musictify-audio\n(ringbuf, queue, engine, NO tokio)"]
+    LIB["musictify-library\n(rusqlite WAL + FTS5, scanner, normalizer)"]
+    DL["musictify-downloader\n(yt-dlp sidecar, URL validator, queue)"]
+    SYNC["musictify-sync\n(YT Music cookie auth, sync)"]
+    STATS["musictify-stats\n(play history, charts, Smart Shuffle)"]
+    PLAT["musictify-platform\n(SMTC/MPRIS, tray, OS keyring)"]
+
+    UI --> CORE
+    UI --> AUDIO
+    UI --> LIB
+    UI --> DL
+    UI --> SYNC
+    UI --> STATS
+    UI --> PLAT
+
+    AUDIO --> CORE
+    LIB --> CORE
+    DL --> CORE
+    DL --> LIB
+    SYNC --> CORE
+    SYNC --> PLAT
+    SYNC --> DL
+    STATS --> CORE
+    STATS --> LIB
+    PLAT --> CORE
+```
+
+### Dependency Rules (Enforced)
+
+1. **`musictify-ui` may depend on all other crates.**
+2. **`musictify-core`, `musictify-audio`, and `musictify-library` MUST NEVER depend on `musictify-ui`.**
+3. **`musictify-audio` MUST NEVER depend on `tokio`.** This guarantees the audio playback path cannot be linked into or stalled by async runtime scheduling.
+
+---
+
+## 2. Thread Model & Audio Isolation
+
+To meet the **zero audio stutter (`0`)** invariant even while downloading 3 tracks in parallel and writing play history, execution is partitioned into four isolated domains:
+
+```mermaid
+flowchart LR
+    subgraph UI_T["UI Thread (Iced / wgpu)"]
+        UI["Render Shell & Controls\n(60 FPS target, Mica/Acrylic)"]
+    end
+
+    subgraph AUDIO_T["Real-Time Audio Thread (NO tokio)"]
+        DEC["symphonia Decoder\n(Opus/MP3/FLAC/M4A/Ogg)"]
+        RB["Lock-Free SPSC Ring Buffer\n(ringbuf HeapRb<f32>)"]
+        OUT["cpal Callback / Headless Sink"]
+        DEC --> RB --> OUT
+    end
+
+    subgraph TOKIO_T["tokio Async Runtime"]
+        DB["SQLite WAL\nQueries & Batched Writes"]
+        DL["yt-dlp Sidecar Manager\n(max 3 parallel streams)"]
+        SYNC["Incremental Playlist Sync"]
+    end
+
+    subgraph BG_T["Low-Priority Background Workers"]
+        SCAN["rayon Folder Scanner"]
+        COLOR["image 64x64 Ambient Color"]
+    end
+
+    UI -- "AudioCommand channel\n(Play/Pause/Seek/Volume)" --> AUDIO_T
+    UI -- "Async requests" --> TOKIO_T
+    UI -- "Scan trigger" --> BG_T
+    BG_T -- "Upsert metadata" --> DB
+```
+
+- **Communication with audio:** A lightweight command channel (`Play`, `Pause`, `SeekMs`, `SetVolume`, `Stop`) and a lock-free single-producer single-consumer (SPSC) PCM ring buffer with zero-allocation underrun tracking.
+- **No blocking in audio:** File I/O on the hot callback, SQLite queries, network sockets, and `tokio` locks are strictly forbidden on the audio thread.
+- **Background workers:** Folder scanning (`rayon` + `lofty`) and dominant color extraction (`64x64` thumbnails) run at low priority and never preempt playback.
+
+---
+
+## 3. SQLite Schema, WAL, FTS5 & Migrations
+
+All library state resides in a single SQLite database (`library.db`) configured for concurrent read/write performance and bounded memory:
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA cache_size = -16000; -- 16 MB page cache
+PRAGMA foreign_keys = ON;
+```
+
+### Core Tables
+
+- **`tracks`**: `id`, `yt_video_id` (UNIQUE nullable for local files), `title`, `artist_raw`, `album`, `genre`, `duration_ms`, `file_path` (relative), `cover_path` (relative), `dominant_color_hex`, `added_at`
+- **`track_artists`**: `track_id`, `artist_name` (many-to-many for collaborations split by normalizer)
+- **`playlists`**: `id`, `name`, `description`, `cover_path`, `source_type` (`custom` | `yt_sync` | `auto`), `yt_playlist_id`, `last_synced_at`
+- **`playlist_tracks`**: `playlist_id`, `track_id`, `position`, `added_at`
+- **`play_history`**: `id`, `track_id`, `played_at`, `listened_ms`, `completed`, `skipped`
+- **`download_queue`**: `id`, `yt_url`, `yt_video_id`, `target_playlist_id`, `status`, `progress_pct`, `retry_count`
+- **`schema_meta`**: `version`, `applied_at`
+- **`tracks_fts`**: FTS5 virtual table indexing `title`, `artist`, `album`, and `genre` for `< 20 ms` target (`< 50 ms` pass) prefix search across 15,000+ tracks.
+
+### Required Indexes & Pagination
+
+- Composite index on `play_history(track_id, played_at)`
+- Indexes on `tracks(yt_video_id)` and `playlist_tracks(playlist_id, position)`
+- Track list queries are **always paginated** (`LIMIT`/`OFFSET` or keyset); 15,000 tracks are never loaded into memory at once.
+
+### Safe Migrations
+
+1. Migrations are numbered SQL files embedded in the binary (starting with `0001_init.sql`).
+2. Before applying a newer schema version on startup, Musictify copies `library.db` to `library.db.bak.<version>`.
+3. Each migration executes inside a single SQLite transaction.
+4. On any error, the database is restored from backup and a clear error is surfaced to the user.
+5. CI tests migrations against sample databases from earlier schema versions.
+
+---
+
+## 4. Security Boundaries
+
+- **External process execution:** `yt-dlp` is invoked via `tokio::process::Command` with separate `.arg(...)` arguments — never `sh -c` or `cmd /C`.
+- **URL allowlist:** Only `https://` URLs targeting official YouTube / YouTube Music hosts pass validation.
+- **Physical filenames:** Use `yt_video_id` or content hash, never raw track titles; title sanitizers strip `..`, `/`, `\`, control characters, and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
+- **Credentials:** OS Keyring only (`keyring` crate). Cookies are scoped strictly to `music.youtube.com` and `.youtube.com`. No plaintext fallback is permitted.
+- **Offline Strict mode:** Disables all outbound network activity across `downloader`, `sync`, and optional enrichment.
+
+---
+
+## 5. Portability & `.musicbak` Bundles
+
+- **Relative paths only:** `tracks.file_path` and `tracks.cover_path` store paths relative to the user's configured **Root Music Folder** (e.g. `tracks/abc123.opus`).
+- **Seamless relocation:** Moving a library to another drive or PC only requires updating the Root Music Folder setting. All playlists, Smart Shuffle weights, and listening history stay intact with zero rescanning or re-downloading.
+- **`.musicbak` backup bundle:** Packages `library.db` and non-secret configuration without copying bulky audio files. Credentials are **never** included.
+- **Open playlist exchange:** Playlists can be exported and imported as `.m3u8` and `.json`.
+- **Schema validation on import:** Importing a `.musicbak` bundle verifies `schema_meta.version` and safely migrates if needed.

@@ -1,0 +1,11 @@
+[package]
+name = "musictify-platform"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "OS integration adapters (keyring, SMTC/MPRIS media controls, tray state) for Musictify."
+
+[dependencies]
+musictify-core = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
