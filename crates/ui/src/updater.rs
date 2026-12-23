@@ -5,7 +5,6 @@
 //! [`CURRENT_APP_VERSION`]. Respects Offline Strict mode: when `offline_strict`
 //! is `true`, no outbound network request is ever made.
 
-use std::cmp::Ordering;
 use std::process::Command;
 
 use serde::Deserialize;
@@ -38,27 +37,13 @@ pub struct AppUpdateInfo {
 }
 
 /// Parsed semantic version (`major.minor.patch[-prerelease]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
-    pub is_prerelease: bool,
-}
-
-impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
-            // A stable release is newer than a pre-release of the same X.Y.Z.
-            .then_with(|| (!self.is_prerelease).cmp(&!other.is_prerelease))
-    }
-}
-
-impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+    /// Stable releases (`true`) sort higher than pre-releases (`false`) of the same `X.Y.Z`.
+    pub is_stable: bool,
 }
 
 /// Parses a version string such as `"v0.1.2"`, `"0.1.3"`, or `"v1.0.0-rc.1"`.
@@ -69,9 +54,9 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
     }
 
     let core_no_build = trimmed.split('+').next()?;
-    let (core, is_prerelease) = match core_no_build.split_once('-') {
-        Some((base, pre)) if !pre.is_empty() => (base, true),
-        _ => (core_no_build, false),
+    let (core, is_stable) = match core_no_build.split_once('-') {
+        Some((base, pre)) if !pre.is_empty() => (base, false),
+        _ => (core_no_build, true),
     };
 
     let mut parts = core.split('.');
@@ -86,7 +71,7 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
         major,
         minor,
         patch,
-        is_prerelease,
+        is_stable,
     })
 }
 
@@ -95,10 +80,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     let (Some(curr), Some(cand)) = (parse_semver(current), parse_semver(candidate)) else {
         return false;
     };
-    if cand.is_prerelease {
-        return false;
-    }
-    cand > curr
+    cand.is_stable && cand > curr
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,7 +94,7 @@ struct GitHubLatestRelease {
     prerelease: bool,
 }
 
-/// Parses a GitHub `/releases/latest` JSON payload and returns [`Some(AppUpdateInfo)`]
+/// Parses a GitHub `/releases/latest` JSON payload and returns `Some(`[`AppUpdateInfo`]`)`
 /// when a newer stable release is available for `current_version`.
 pub fn parse_github_release_json(
     json_bytes: &[u8],
@@ -257,7 +239,7 @@ mod tests {
                 major: 0,
                 minor: 1,
                 patch: 2,
-                is_prerelease: false,
+                is_stable: true,
             })
         );
         assert_eq!(
@@ -266,7 +248,7 @@ mod tests {
                 major: 1,
                 minor: 2,
                 patch: 3,
-                is_prerelease: false,
+                is_stable: true,
             })
         );
         assert_eq!(
@@ -275,7 +257,7 @@ mod tests {
                 major: 0,
                 minor: 2,
                 patch: 0,
-                is_prerelease: true,
+                is_stable: false,
             })
         );
         assert!(parse_semver("latest").is_none());

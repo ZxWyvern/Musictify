@@ -4,6 +4,8 @@
 #[cfg(feature = "gui")]
 pub mod gui;
 #[cfg(feature = "gui")]
+pub mod gui_helpers;
+#[cfg(feature = "gui")]
 pub mod hot_reload;
 #[cfg(feature = "gui")]
 pub mod icons;

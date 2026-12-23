@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -24,7 +24,11 @@ use rustune_audio::{PlaybackCommand, PlaybackState, PlaybackThread};
 use rustune_core::{PlayEvent, Playlist, PlaylistSource, RepeatMode, Track};
 use rustune_downloader::{sanitize_filename, validate_youtube_url};
 use rustune_library::{scan_directory, LibraryDb};
-use rustune_stats::{compute_summary, is_valid_scrobble, smart_shuffle, SmartShuffleConfig};
+use rustune_stats::{compute_summary, is_valid_scrobble};
+
+use crate::gui_helpers::{
+    format_duration_ms, monogram, now_epoch_ms, shuffle_queue_preserving_current, truncate_label,
+};
 
 use crate::hot_reload::{Palette, ReloadOutcome, ThemeWatcher, DEFAULT_THEME_FILE};
 use crate::icons;
@@ -1939,13 +1943,15 @@ impl RustuneApp {
             };
             list = list.push(sidebar_item(
                 p,
-                "All Tracks",
-                &sub,
-                Color::from_rgb8(69, 44, 179),
-                6.0,
-                icons::music(18.0, Color::WHITE).into(),
-                self.view == View::Home,
-                Message::Navigate(View::Home),
+                SidebarItem {
+                    title: "All Tracks".to_string(),
+                    subtitle: sub,
+                    tint: Color::from_rgb8(69, 44, 179),
+                    radius: 6.0,
+                    art: icons::music(18.0, Color::WHITE).into(),
+                    active: self.view == View::Home,
+                    on_press: Message::Navigate(View::Home),
+                },
             ));
         }
 
@@ -1960,14 +1966,16 @@ impl RustuneApp {
                 };
                 list = list.push(sidebar_item(
                     p,
-                    &pl.name,
-                    &sub,
-                    self.sleeve_color(i + 1),
-                    6.0,
-                    text(monogram(&pl.name)).size(13).color(Color::WHITE).into(),
-                    self.view == View::Playlists
-                        && self.selected_playlist_id.as_deref() == Some(pl.id.as_str()),
-                    Message::OpenPlaylist(pl.id.clone()),
+                    SidebarItem {
+                        title: pl.name.clone(),
+                        subtitle: sub,
+                        tint: self.sleeve_color(i + 1),
+                        radius: 6.0,
+                        art: text(monogram(&pl.name)).size(13).color(Color::WHITE).into(),
+                        active: self.view == View::Playlists
+                            && self.selected_playlist_id.as_deref() == Some(pl.id.as_str()),
+                        on_press: Message::OpenPlaylist(pl.id.clone()),
+                    },
                 ));
             }
         }
@@ -1984,15 +1992,18 @@ impl RustuneApp {
                 } else {
                     format!("Artist, {count} songs")
                 };
+                let art = text(monogram(&name)).size(13).color(Color::WHITE).into();
                 list = list.push(sidebar_item(
                     p,
-                    &name,
-                    &sub,
-                    self.sleeve_color(i + 2),
-                    style::RADIUS_PILL,
-                    text(monogram(&name)).size(13).color(Color::WHITE).into(),
-                    false,
-                    Message::Navigate(View::Artists),
+                    SidebarItem {
+                        title: name,
+                        subtitle: sub,
+                        tint: self.sleeve_color(i + 2),
+                        radius: style::RADIUS_PILL,
+                        art,
+                        active: false,
+                        on_press: Message::Navigate(View::Artists),
+                    },
                 ));
             }
         }
@@ -2012,13 +2023,15 @@ impl RustuneApp {
                 };
                 list = list.push(sidebar_item(
                     p,
-                    &name,
-                    &sub,
-                    self.sleeve_color(i),
-                    6.0,
-                    icons::folder(18.0, p.text_secondary).into(),
-                    false,
-                    Message::Navigate(View::Formats),
+                    SidebarItem {
+                        title: name,
+                        subtitle: sub,
+                        tint: self.sleeve_color(i),
+                        radius: 6.0,
+                        art: icons::folder(18.0, p.text_secondary).into(),
+                        active: false,
+                        on_press: Message::Navigate(View::Formats),
+                    },
                 ));
             }
         }
@@ -3581,17 +3594,26 @@ impl RustuneApp {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sidebar_item<'a>(
-    p: &'a Palette,
-    title: &str,
-    subtitle: &str,
+struct SidebarItem<'a> {
+    title: String,
+    subtitle: String,
     tint: Color,
     radius: f32,
     art: Element<'a, Message>,
     active: bool,
     on_press: Message,
-) -> Element<'a, Message> {
+}
+
+fn sidebar_item<'a>(p: &'a Palette, item: SidebarItem<'a>) -> Element<'a, Message> {
+    let SidebarItem {
+        title,
+        subtitle,
+        tint,
+        radius,
+        art,
+        active,
+        on_press,
+    } = item;
     button(
         row![
             container(art)
@@ -3601,12 +3623,10 @@ fn sidebar_item<'a>(
                 .align_y(Vertical::Center)
                 .style(move |_| style::cover_tile(tint, radius)),
             column![
-                text(title.to_string()).size(13).color(if active {
-                    p.accent
-                } else {
-                    p.text_primary
-                }),
-                text(subtitle.to_string()).size(11).color(p.text_secondary),
+                text(title)
+                    .size(13)
+                    .color(if active { p.accent } else { p.text_primary }),
+                text(subtitle).size(11).color(p.text_secondary),
             ]
             .spacing(2),
         ]
@@ -3811,139 +3831,4 @@ fn queue_next_row<'a>(
         .on_enter(Message::QueueDragEnter(idx))
         .on_release(Message::QueueDrop)
         .into()
-}
-
-fn monogram(title: &str) -> String {
-    let letters: String = title
-        .split_whitespace()
-        .filter_map(|w| w.chars().next())
-        .filter(|c| c.is_alphanumeric())
-        .take(2)
-        .collect();
-    if letters.is_empty() {
-        "R".to_string()
-    } else {
-        letters.to_ascii_uppercase()
-    }
-}
-
-fn truncate_label(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{}...", head.trim_end())
-    } else {
-        head
-    }
-}
-
-fn format_duration_ms(ms: u64) -> String {
-    let total_secs = ms / 1000;
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    format!("{mins}:{secs:02}")
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// Reorders the queue with Smart Shuffle while keeping the currently playing
-/// track pinned at index `0` so playback and metadata never jump.
-fn shuffle_queue_preserving_current(
-    tracks: &[Track],
-    current_index: Option<usize>,
-    events: &[PlayEvent],
-    now_ms: i64,
-    seed: u64,
-) -> (Vec<Track>, Option<usize>) {
-    if tracks.is_empty() {
-        return (Vec::new(), None);
-    }
-
-    let Some(cur_idx) = current_index.filter(|&i| i < tracks.len()) else {
-        let shuffled = smart_shuffle(tracks, events, now_ms, seed, SmartShuffleConfig::default());
-        let next = if shuffled.is_empty() { None } else { Some(0) };
-        return (shuffled, next);
-    };
-
-    let current = tracks[cur_idx].clone();
-    let remaining: Vec<Track> = tracks
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i != cur_idx)
-        .map(|(_, t)| t.clone())
-        .collect();
-
-    let shuffled_rest = smart_shuffle(
-        &remaining,
-        events,
-        now_ms,
-        seed,
-        SmartShuffleConfig::default(),
-    );
-
-    let mut result = Vec::with_capacity(tracks.len());
-    result.push(current);
-    result.extend(shuffled_rest);
-    (result, Some(0))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_track(id: &str, artist: &str) -> Track {
-        Track {
-            id: id.to_string(),
-            title: format!("Title {id}"),
-            artist: artist.to_string(),
-            artists: vec![artist.to_string()],
-            album: None,
-            genre: None,
-            file_path: format!("{id}.mp3"),
-            duration_ms: 180_000,
-            file_size_bytes: 0,
-            modified_at_ms: 0,
-            format: "mp3".to_string(),
-            content_hash: None,
-            added_at_ms: 0,
-        }
-    }
-
-    #[test]
-    fn shuffle_preserves_currently_playing_track_and_reorders_queue() {
-        let tracks = vec![
-            sample_track("t1", "Artist A"),
-            sample_track("t2", "Artist B"),
-            sample_track("t3", "Artist C"),
-            sample_track("t4", "Artist D"),
-            sample_track("t5", "Artist E"),
-        ];
-
-        let (shuffled, next_idx) =
-            shuffle_queue_preserving_current(&tracks, Some(2), &[], 1000, 42);
-        assert_eq!(next_idx, Some(0));
-        assert_eq!(shuffled.len(), tracks.len());
-        assert_eq!(shuffled[0].id, "t3");
-
-        let mut ids: Vec<&str> = shuffled.iter().map(|t| t.id.as_str()).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, vec!["t1", "t2", "t3", "t4", "t5"]);
-    }
-
-    #[test]
-    fn shuffle_handles_empty_and_none_current_index() {
-        let (empty, idx) = shuffle_queue_preserving_current(&[], Some(0), &[], 1000, 1);
-        assert!(empty.is_empty());
-        assert_eq!(idx, None);
-
-        let tracks = vec![sample_track("t1", "A"), sample_track("t2", "B")];
-        let (shuffled, idx) = shuffle_queue_preserving_current(&tracks, None, &[], 1000, 7);
-        assert_eq!(shuffled.len(), 2);
-        assert_eq!(idx, Some(0));
-    }
 }

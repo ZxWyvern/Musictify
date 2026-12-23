@@ -75,139 +75,28 @@ impl CpalAudioOutput {
         let volume_bits = Arc::new(AtomicU32::new(initial_vol.to_bits()));
         let stream_error = Arc::new(Mutex::new(None));
 
+        let shared = StreamShared {
+            paused: &paused,
+            volume_bits: &volume_bits,
+            flush_epoch: &flush_epoch,
+            flush_ack: &flush_ack,
+            stream_error: &stream_error,
+            initial_volume: initial_vol,
+        };
+
         let stream = match sample_format {
-            SampleFormat::F32 => build_typed_stream::<f32>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::F64 => build_typed_stream::<f64>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::I8 => build_typed_stream::<i8>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::I16 => build_typed_stream::<i16>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::I24 => build_typed_stream::<I24>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::I32 => build_typed_stream::<i32>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::I64 => build_typed_stream::<i64>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::U8 => build_typed_stream::<u8>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::U16 => build_typed_stream::<u16>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::U24 => build_typed_stream::<U24>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::U32 => build_typed_stream::<u32>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
-            SampleFormat::U64 => build_typed_stream::<u64>(
-                &device,
-                &config,
-                consumer,
-                &paused,
-                &volume_bits,
-                &flush_epoch,
-                &flush_ack,
-                &stream_error,
-                initial_vol,
-            )?,
+            SampleFormat::F32 => build_typed_stream::<f32>(&device, &config, consumer, shared)?,
+            SampleFormat::F64 => build_typed_stream::<f64>(&device, &config, consumer, shared)?,
+            SampleFormat::I8 => build_typed_stream::<i8>(&device, &config, consumer, shared)?,
+            SampleFormat::I16 => build_typed_stream::<i16>(&device, &config, consumer, shared)?,
+            SampleFormat::I24 => build_typed_stream::<I24>(&device, &config, consumer, shared)?,
+            SampleFormat::I32 => build_typed_stream::<i32>(&device, &config, consumer, shared)?,
+            SampleFormat::I64 => build_typed_stream::<i64>(&device, &config, consumer, shared)?,
+            SampleFormat::U8 => build_typed_stream::<u8>(&device, &config, consumer, shared)?,
+            SampleFormat::U16 => build_typed_stream::<u16>(&device, &config, consumer, shared)?,
+            SampleFormat::U24 => build_typed_stream::<U24>(&device, &config, consumer, shared)?,
+            SampleFormat::U32 => build_typed_stream::<u32>(&device, &config, consumer, shared)?,
+            SampleFormat::U64 => build_typed_stream::<u64>(&device, &config, consumer, shared)?,
             other => {
                 return Err(CoreError::AudioError(format!(
                     "unsupported output sample format: {other}"
@@ -305,17 +194,21 @@ fn select_output_config(device: &Device) -> CoreResult<SupportedStreamConfig> {
         .unwrap_or_else(|| best.with_max_sample_rate()))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct StreamShared<'a> {
+    paused: &'a Arc<AtomicBool>,
+    volume_bits: &'a Arc<AtomicU32>,
+    flush_epoch: &'a Arc<AtomicU64>,
+    flush_ack: &'a Arc<AtomicU64>,
+    stream_error: &'a Arc<Mutex<Option<String>>>,
+    initial_volume: f32,
+}
+
 fn build_typed_stream<T>(
     device: &Device,
     config: &StreamConfig,
     mut consumer: PcmRingConsumer,
-    paused: &Arc<AtomicBool>,
-    volume_bits: &Arc<AtomicU32>,
-    flush_epoch: &Arc<AtomicU64>,
-    flush_ack: &Arc<AtomicU64>,
-    stream_error: &Arc<Mutex<Option<String>>>,
-    initial_volume: f32,
+    shared: StreamShared<'_>,
 ) -> CoreResult<Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -325,14 +218,17 @@ where
     let frames_per_chunk = (SCRATCH_SAMPLES / channels).max(1);
     let chunk_samples = frames_per_chunk * channels;
 
-    let paused_cb = Arc::clone(paused);
-    let volume_cb = Arc::clone(volume_bits);
-    let flush_cb = Arc::clone(flush_epoch);
-    let flush_ack_cb = Arc::clone(flush_ack);
-    let stream_error_cb = Arc::clone(stream_error);
+    let paused_cb = Arc::clone(shared.paused);
+    let volume_cb = Arc::clone(shared.volume_bits);
+    let flush_cb = Arc::clone(shared.flush_epoch);
+    let flush_ack_cb = Arc::clone(shared.flush_ack);
+    let stream_error_cb = Arc::clone(shared.stream_error);
     let mut seen_epoch = 0u64;
-    let mut gain_smoother =
-        GainSmoother::new(perceptual_gain(initial_volume), sample_rate, SMOOTH_RAMP_MS);
+    let mut gain_smoother = GainSmoother::new(
+        perceptual_gain(shared.initial_volume),
+        sample_rate,
+        SMOOTH_RAMP_MS,
+    );
     let mut scratch = [0.0f32; SCRATCH_SAMPLES];
 
     device

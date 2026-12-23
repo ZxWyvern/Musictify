@@ -105,7 +105,10 @@ impl QueueManager {
     /// Advances to the next track according to the active `RepeatMode`.
     ///
     /// Named `next()` as part of the playback queue API paired with `previous()`.
-    #[allow(clippy::should_implement_trait)]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "PlaybackQueue::next is paired with previous() and is not an Iterator"
+    )]
     pub fn next(&mut self) -> Option<&Track> {
         if self.items.is_empty() {
             return None;

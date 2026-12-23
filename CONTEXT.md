@@ -3,11 +3,11 @@
 > Concise, high-signal project context for human contributors and AI agents.
 > Repository: <https://github.com/ZxWyvern/Rustune> · Source of truth: [PRD v2.1](docs/prd/PRD_v2.1.md) · License: [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu).
 
-## 1. Product Vision & Current Status (`v0.1.4` Ready-to-Ship)
+## 1. Product Vision & Current Status (`v0.1.5` Ready-to-Ship)
 
 **Rustune** is an **offline-first**, Spotify-inspired desktop music player with **glassmorphism** aesthetics, written in **Rust**. Target platform is **Windows 11** (Linux CLI ships now; full Linux desktop port follows after `v1.0`; macOS later).
 
-- **Current status:** `v0.1.4` ready-to-ship across an 8-crate Cargo workspace with:
+- **Current status:** `v0.1.5` ready-to-ship across an 8-crate Cargo workspace with:
   - **GUI:** `iced 0.14` 3-panel glassmorphism shell (`rustune-gui` behind `gui` feature).
   - **Audio:** `symphonia 0.6` decoding + optional `cpal 0.18` `PlaybackThread` (behind `hardware-audio` feature) + lock-free `ringbuf`.
   - **Library & Storage:** SQLite (`rusqlite` + WAL + FTS5) with **migrations v1–v3** (incl. offline `track_lyrics` cache), `lofty 0.26` metadata extraction (including `genre`), `.m3u8` import/export, and `.musicbak` backup/restore.
