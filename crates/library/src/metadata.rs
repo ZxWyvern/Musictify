@@ -1,0 +1,77 @@
+//! Audio tag & duration reader backed by `lofty` (PRD §3.1, F-05, F-15).
+//!
+//! Safely extracts `title`, `artist`, `album`, `genre`, `duration_ms`, and
+//! embedded cover-art presence from MP3 (ID3), FLAC/Ogg (Vorbis Comments),
+//! M4A/AAC (MP4 atoms), and Opus containers. Returns [`AudioMetadata::default`]
+//! when a file has no readable tags so scanning never fails on minimal files.
+
+use std::path::Path;
+
+use lofty::config::ParseOptions;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::Accessor;
+
+/// Extracted metadata fields from an audio file on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioMetadata {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub has_cover_art: bool,
+}
+
+/// Reads metadata tags and stream duration from `path` via `lofty`.
+///
+/// Missing or malformed tag frames are tolerated and left as `None` so the
+/// scanner can fall back cleanly to filename parsing.
+pub fn read_audio_metadata(path: &Path) -> AudioMetadata {
+    let Ok(probe) = Probe::open(path) else {
+        return AudioMetadata::default();
+    };
+    let probe = probe.options(ParseOptions::new().read_properties(true).read_tags(true));
+    let Ok(tagged_file) = probe.read() else {
+        return AudioMetadata::default();
+    };
+
+    let duration_ms = Some(tagged_file.properties().duration().as_millis() as u64);
+    let mut meta = AudioMetadata {
+        duration_ms,
+        ..AudioMetadata::default()
+    };
+
+    if let Some(tag) = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())
+    {
+        meta.title = tag.title().and_then(non_empty_trimmed);
+        meta.artist = tag.artist().and_then(non_empty_trimmed);
+        meta.album = tag.album().and_then(non_empty_trimmed);
+        meta.genre = tag.genre().and_then(non_empty_trimmed);
+        meta.has_cover_art = !tag.pictures().is_empty();
+    }
+
+    meta
+}
+
+fn non_empty_trimmed(val: impl AsRef<str>) -> Option<String> {
+    let trimmed = val.as_ref().trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_empty_file_returns_default_metadata() {
+        let missing = read_audio_metadata(Path::new("/nonexistent/rustune_no_such_track.flac"));
+        assert_eq!(missing, AudioMetadata::default());
+    }
+}

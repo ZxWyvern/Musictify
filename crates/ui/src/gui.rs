@@ -520,7 +520,7 @@ impl RustuneApp {
                 .size(10)
                 .color(Color::from_rgb8(161, 161, 170)),
             nav_btn("By Artist", View::Artists),
-            nav_btn("By Format", View::Formats),
+            nav_btn("By Genre", View::Formats),
             container(text("")).height(Length::Fill),
             button(text(offline_label).size(12))
                 .width(Length::Fill)
@@ -837,17 +837,15 @@ impl RustuneApp {
         for t in &self.tracks {
             let key = if by_artist {
                 t.artist.clone()
-            } else if t.format.is_empty() {
-                "Unknown".to_string()
             } else {
-                t.format.to_ascii_uppercase()
+                t.genre.clone().unwrap_or_else(|| "Unknown".to_string())
             };
             *counts.entry(key).or_insert(0) += 1;
         }
         let heading = if by_artist {
             "Auto-Organized by Artist"
         } else {
-            "Auto-Organized by Format"
+            "Auto-Organized by Genre"
         };
         let list = counts
             .into_iter()
@@ -1050,6 +1048,7 @@ fn demo_tracks() -> Vec<Track> {
             artist: "Aurora Vale".to_string(),
             artists: vec!["Aurora Vale".to_string()],
             album: Some("Refraction".to_string()),
+            genre: Some("Electronic".to_string()),
             file_path: "tracks/midnight_glass.flac".to_string(),
             duration_ms: 224_000,
             file_size_bytes: 0,
@@ -1064,6 +1063,7 @@ fn demo_tracks() -> Vec<Track> {
             artist: "Solis".to_string(),
             artists: vec!["Solis".to_string(), "Kairo".to_string()],
             album: Some("City After 2AM".to_string()),
+            genre: Some("Synthwave".to_string()),
             file_path: "tracks/neon_rain.opus".to_string(),
             duration_ms: 198_000,
             file_size_bytes: 0,
@@ -1078,6 +1078,7 @@ fn demo_tracks() -> Vec<Track> {
             artist: "Hana Mori".to_string(),
             artists: vec!["Hana Mori".to_string()],
             album: Some("Quiet Hours".to_string()),
+            genre: Some("Lo-Fi".to_string()),
             file_path: "tracks/paper_lanterns.mp3".to_string(),
             duration_ms: 175_000,
             file_size_bytes: 0,
@@ -1092,6 +1093,7 @@ fn demo_tracks() -> Vec<Track> {
             artist: "Nusa Sound".to_string(),
             artists: vec!["Nusa Sound".to_string()],
             album: Some("Monsoon".to_string()),
+            genre: Some("Ambient".to_string()),
             file_path: "tracks/echoes_in_jakarta.flac".to_string(),
             duration_ms: 263_000,
             file_size_bytes: 0,

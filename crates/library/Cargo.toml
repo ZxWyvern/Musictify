@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+lofty.workspace = true
 rustune-core.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true

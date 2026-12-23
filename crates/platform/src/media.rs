@@ -77,6 +77,7 @@ mod tests {
             artist: "Boards of Canada".to_string(),
             artists: vec!["Boards of Canada".to_string()],
             album: None,
+            genre: None,
             file_path: "boc/dawn.flac".to_string(),
             duration_ms: 235_000,
             file_size_bytes: 0,

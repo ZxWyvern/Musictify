@@ -163,6 +163,7 @@ mod tests {
             artist: artist.to_string(),
             artists: vec![artist.to_string()],
             album: None,
+            genre: None,
             file_path: format!("{id}.flac"),
             duration_ms: 180_000,
             file_size_bytes: 1_000,

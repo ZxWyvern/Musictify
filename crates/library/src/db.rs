@@ -14,10 +14,16 @@ pub struct Migration {
 }
 
 /// Built-in schema migrations applied in ascending version order.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("../migrations/0001_init.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("../migrations/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("../migrations/0002_add_track_genre.sql"),
+    },
+];
 
 /// Thread-safe handle to the SQLite library database (WAL + FTS5).
 pub struct LibraryDb {

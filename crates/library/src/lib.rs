@@ -4,11 +4,13 @@
 
 pub mod db;
 pub mod error;
+pub mod metadata;
 pub mod repo;
 pub mod scanner;
 
 pub use db::{LibraryDb, Migration, MIGRATIONS};
 pub use error::LibraryError;
+pub use metadata::{read_audio_metadata, AudioMetadata};
 pub use scanner::{scan_directory, ScanSummary, SUPPORTED_EXTENSIONS};
 
 #[cfg(test)]
@@ -28,6 +30,7 @@ mod tests {
             artist: artist.to_string(),
             artists: Vec::new(),
             album: Some("Discovery".to_string()),
+            genre: None,
             file_path: path.to_string(),
             duration_ms: 210_000,
             file_size_bytes: 1_024,
@@ -43,25 +46,28 @@ mod tests {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("library.db");
         let db = LibraryDb::open(&db_path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
 
-        let track = sample_track("t1", "One More Time", "Daft Punk", "daft.flac");
+        let mut track = sample_track("t1", "One More Time", "Daft Punk", "daft.flac");
+        track.genre = Some("Electronic".to_string());
         db.upsert_track(&track).unwrap();
+        let loaded = db.list_tracks(0, 10).unwrap();
+        assert_eq!(loaded[0].genre.as_deref(), Some("Electronic"));
 
         let bad_migration = [Migration {
-            version: 2,
+            version: 3,
             sql: "INVALID SQL SYNTAX THAT MUST FAIL;",
         }];
         let err = db.run_migrations(&bad_migration);
         assert!(err.is_err());
 
-        let backup_path = Path::new(&format!("{}.bak.2", db_path.display())).to_path_buf();
+        let backup_path = Path::new(&format!("{}.bak.3", db_path.display())).to_path_buf();
         assert!(
             backup_path.exists(),
             "expected migration backup at {}",
             backup_path.display()
         );
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
     }
 
     #[test]
