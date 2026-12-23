@@ -215,3 +215,11 @@ pub fn grip<'a>(size: f32, color: Color) -> Svg<'a> {
         color,
     )
 }
+
+pub fn lyrics<'a>(size: f32, color: Color) -> Svg<'a> {
+    render(
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15a4 4 0 0 0 4-4V6a4 4 0 0 0-8 0v5a4 4 0 0 0 4 4Z"/><path d="M19 11a7 7 0 0 1-14 0M12 18v3M8 21h8"/></svg>"##,
+        size,
+        color,
+    )
+}

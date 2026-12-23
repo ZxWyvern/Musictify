@@ -20,7 +20,7 @@ use rustune_stats::{
 };
 use rustune_sync::EXPERIMENTAL_COOKIE_AUTH_WARNING;
 use rustune_ui::{
-    contrast_ratio, needs_dark_scrim, GLASS_BG, GLASS_BORDER, MIN_CONTRAST_RATIO,
+    contrast_ratio, needs_dark_scrim, updater, GLASS_BG, GLASS_BORDER, MIN_CONTRAST_RATIO,
     PERFORMANCE_FPS_THRESHOLD, PERFORMANCE_WINDOW_SECS,
 };
 
@@ -104,6 +104,11 @@ enum Commands {
         bundle: PathBuf,
         #[arg(long)]
         db: PathBuf,
+    },
+    /// Checks GitHub Releases for a newer Rustune version (requires --online).
+    CheckUpdate {
+        #[arg(long, default_value_t = false)]
+        online: bool,
     },
 }
 
@@ -428,5 +433,25 @@ fn main() -> Result<()> {
         Commands::ImportM3u8 { db, file, name } => cmd_import_m3u8(&db, &file, &name),
         Commands::Backup { db, out } => cmd_backup(&db, &out),
         Commands::Restore { bundle, db } => cmd_restore(&bundle, &db),
+        Commands::CheckUpdate { online } => cmd_check_update(online),
     }
+}
+
+fn cmd_check_update(online: bool) -> Result<()> {
+    let offline_strict = !online;
+    match updater::check_for_app_update(offline_strict) {
+        Ok(Some(info)) => {
+            println!(
+                "WARNING: Update required! Rustune v{} is available (you are on v{}). Download: {}",
+                info.latest_version, info.current_version, info.release_url
+            );
+        }
+        Ok(None) => {
+            println!("Rustune v{} is up to date.", updater::CURRENT_APP_VERSION);
+        }
+        Err(msg) => {
+            println!("{msg}");
+        }
+    }
+    Ok(())
 }

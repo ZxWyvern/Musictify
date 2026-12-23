@@ -30,9 +30,11 @@ use crate::hot_reload::{Palette, ReloadOutcome, ThemeWatcher, DEFAULT_THEME_FILE
 use crate::icons;
 use crate::import_progress::{ImportItemProgress, ImportItemState, ImportProgressHandle};
 use crate::importer::{self, ImportReport, SidecarReport, DEFAULT_DOWNLOAD_DIR};
+use crate::lyrics::{self, FetchedLyrics, LyricsData};
 use crate::settings::{self, AppSettings, DEFAULT_SETTINGS_FILE};
 use crate::style;
 use crate::theme::parse_hex_rgb;
+use crate::updater::{self, AppUpdateInfo};
 
 /// Active main-stage view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub enum View {
     Downloads,
     Artists,
     Formats,
+    Lyrics,
 }
 
 /// Filter chip shared by the Home stage and Your Library sidebar.
@@ -65,11 +68,18 @@ pub enum Message {
     ToggleMaximizeWindow,
     CloseWindow,
     ToggleOfflineStrict,
+    CheckForAppUpdate,
+    AppUpdateChecked(Result<Option<AppUpdateInfo>, String>),
+    OpenUpdateReleaseUrl(String),
+    DismissUpdateBanner,
     TogglePerformanceMode,
     ToggleHotReload,
     HotReloadTick,
     PlaybackTick,
     ToggleQueue,
+    ToggleLyricsView,
+    RefreshLyrics,
+    LyricsFetched(String, Result<Option<FetchedLyrics>, String>),
     QueueDragStart(usize),
     QueueDragEnter(usize),
     QueueDrop,
@@ -159,6 +169,15 @@ pub struct RustuneApp {
     playback_watch_ticks: u8,
     status_message: String,
     url_validation_status: Option<(bool, String)>,
+    available_update: Option<AppUpdateInfo>,
+    update_banner_dismissed: bool,
+    update_check_in_flight: bool,
+    has_checked_update_this_session: bool,
+    active_lyrics: Option<LyricsData>,
+    lyrics_loading_track_id: Option<String>,
+    lyrics_error: Option<String>,
+    last_lyrics_line_idx: Option<usize>,
+    lyrics_scroll_id: iced::widget::Id,
 }
 
 impl Default for RustuneApp {
@@ -273,7 +292,126 @@ impl RustuneApp {
             playback_watch_ticks: 40,
             status_message,
             url_validation_status: None,
+            available_update: None,
+            update_banner_dismissed: false,
+            update_check_in_flight: false,
+            has_checked_update_this_session: false,
+            active_lyrics: None,
+            lyrics_loading_track_id: None,
+            lyrics_error: None,
+            last_lyrics_line_idx: None,
+            lyrics_scroll_id: iced::widget::Id::new("lyrics_scroll"),
         }
+    }
+
+    /// Boots the GUI and triggers a background update check when Online.
+    pub fn boot() -> (Self, Task<Message>) {
+        let mut app = Self::new();
+        if !app.offline_strict {
+            app.update_check_in_flight = true;
+            let task = app.spawn_update_check_task();
+            return (app, task);
+        }
+        (app, Task::none())
+    }
+
+    fn spawn_update_check_task(&self) -> Task<Message> {
+        let offline_strict = self.offline_strict;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || updater::check_for_app_update(offline_strict))
+                    .await
+                    .unwrap_or_else(|err| Err(format!("Update check task failed: {err}")))
+            },
+            Message::AppUpdateChecked,
+        )
+    }
+
+    fn sync_lyrics_for_current_track(&mut self, force_refresh: bool) -> Task<Message> {
+        let Some(track) = self.current_track().cloned() else {
+            self.active_lyrics = None;
+            self.lyrics_error = None;
+            self.last_lyrics_line_idx = None;
+            return Task::none();
+        };
+
+        if !force_refresh {
+            if self
+                .active_lyrics
+                .as_ref()
+                .is_some_and(|l| l.track_id == track.id)
+            {
+                return Task::none();
+            }
+
+            if let Ok(Some(cached)) = self.db.get_track_lyrics(&track.id) {
+                self.active_lyrics = Some(lyrics::build_lyrics_data(
+                    track.id,
+                    cached.synced_lrc.as_deref(),
+                    cached.plain_lyrics.as_deref(),
+                    format!("{} (cached)", cached.source),
+                ));
+                self.lyrics_error = None;
+                self.last_lyrics_line_idx = None;
+                return Task::none();
+            }
+
+            let roots = settings::collect_roots(&self.settings_snapshot());
+            if let Some(audio_path) = settings::resolve_track_path(&track.file_path, &roots) {
+                if let Some(local) = lyrics::load_sidecar_lrc(&audio_path) {
+                    let _ = self.db.upsert_track_lyrics(
+                        &track.id,
+                        local.synced_lrc.as_deref(),
+                        local.plain_lyrics.as_deref(),
+                        &local.source,
+                        now_epoch_ms(),
+                    );
+                    self.active_lyrics = Some(lyrics::build_lyrics_data(
+                        track.id,
+                        local.synced_lrc.as_deref(),
+                        local.plain_lyrics.as_deref(),
+                        local.source,
+                    ));
+                    self.lyrics_error = None;
+                    self.last_lyrics_line_idx = None;
+                    return Task::none();
+                }
+            }
+        }
+
+        if self.offline_strict {
+            if !force_refresh {
+                self.active_lyrics = None;
+            }
+            self.lyrics_error = Some(
+                "Lyrics not cached yet. Switch to Online to download automatically.".to_string(),
+            );
+            self.last_lyrics_line_idx = None;
+            return Task::none();
+        }
+
+        if self.lyrics_loading_track_id.as_deref() == Some(track.id.as_str()) {
+            return Task::none();
+        }
+
+        self.lyrics_loading_track_id = Some(track.id.clone());
+        self.lyrics_error = None;
+        self.last_lyrics_line_idx = None;
+        if force_refresh {
+            self.active_lyrics = None;
+        }
+
+        let track_id = track.id.clone();
+        Task::perform(
+            async move {
+                let res =
+                    tokio::task::spawn_blocking(move || lyrics::fetch_lrclib_lyrics(&track, false))
+                        .await
+                        .unwrap_or_else(|err| Err(format!("Lyrics task failed: {err}")));
+                (track_id, res)
+            },
+            |(id, res)| Message::LyricsFetched(id, res),
+        )
     }
 
     pub fn title(&self) -> String {
@@ -423,6 +561,50 @@ impl RustuneApp {
                     "Offline strict disabled. Link validation is available.".to_string()
                 };
                 self.persist_settings();
+                if !self.offline_strict
+                    && !self.has_checked_update_this_session
+                    && !self.update_check_in_flight
+                {
+                    self.update_check_in_flight = true;
+                    let update_task = self.spawn_update_check_task();
+                    let lyrics_task = self.sync_lyrics_for_current_track(false);
+                    return Task::batch([update_task, lyrics_task]);
+                }
+                if !self.offline_strict {
+                    return self.sync_lyrics_for_current_track(false);
+                }
+            }
+            Message::CheckForAppUpdate => {
+                if !self.offline_strict && !self.update_check_in_flight {
+                    self.update_check_in_flight = true;
+                    return self.spawn_update_check_task();
+                }
+            }
+            Message::AppUpdateChecked(result) => {
+                self.update_check_in_flight = false;
+                self.has_checked_update_this_session = true;
+                match result {
+                    Ok(Some(info)) => {
+                        self.update_banner_dismissed = false;
+                        self.status_message = format!(
+                            "Update available: v{} (current v{}). Please update immediately.",
+                            info.latest_version, info.current_version
+                        );
+                        self.available_update = Some(info);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(error = %err, "app update check did not complete");
+                    }
+                }
+            }
+            Message::OpenUpdateReleaseUrl(url) => {
+                if let Err(err) = updater::open_release_page(&url) {
+                    self.status_message = err;
+                }
+            }
+            Message::DismissUpdateBanner => {
+                self.update_banner_dismissed = true;
             }
             Message::TogglePerformanceMode => {
                 self.performance_mode = !self.performance_mode;
@@ -494,6 +676,30 @@ impl RustuneApp {
                     if snap.finished {
                         self.record_active_play_event(true);
                         self.advance_track(true);
+                        return self.sync_lyrics_for_current_track(false);
+                    }
+                }
+                if self.view == View::Lyrics {
+                    if let Some(lyrics) = &self.active_lyrics {
+                        if !lyrics.synced_lines.is_empty() {
+                            let pos_ms = (self.seek_secs.max(0.0) * 1000.0) as u64;
+                            let active_idx = lyrics::active_lrc_index(&lyrics.synced_lines, pos_ms);
+                            if active_idx != self.last_lyrics_line_idx {
+                                self.last_lyrics_line_idx = active_idx;
+                                if let Some(idx) = active_idx {
+                                    let total = lyrics.synced_lines.len();
+                                    let ratio = if total > 1 {
+                                        (idx as f32 / (total - 1) as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    return iced::widget::operation::snap_to(
+                                        self.lyrics_scroll_id.clone(),
+                                        scrollable::RelativeOffset { x: 0.0, y: ratio },
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -504,6 +710,57 @@ impl RustuneApp {
             }
             Message::ToggleQueue => {
                 self.show_queue = !self.show_queue;
+            }
+            Message::ToggleLyricsView => {
+                self.view = if self.view == View::Lyrics {
+                    View::Home
+                } else {
+                    View::Lyrics
+                };
+                if self.view == View::Lyrics {
+                    return self.sync_lyrics_for_current_track(false);
+                }
+            }
+            Message::RefreshLyrics => {
+                return self.sync_lyrics_for_current_track(true);
+            }
+            Message::LyricsFetched(track_id, result) => {
+                if self.lyrics_loading_track_id.as_deref() == Some(track_id.as_str()) {
+                    self.lyrics_loading_track_id = None;
+                }
+                match result {
+                    Ok(Some(fetched)) => {
+                        let _ = self.db.upsert_track_lyrics(
+                            &track_id,
+                            fetched.synced_lrc.as_deref(),
+                            fetched.plain_lyrics.as_deref(),
+                            &fetched.source,
+                            now_epoch_ms(),
+                        );
+                        if self.current_track().is_some_and(|t| t.id == track_id) {
+                            self.active_lyrics = Some(lyrics::build_lyrics_data(
+                                track_id,
+                                fetched.synced_lrc.as_deref(),
+                                fetched.plain_lyrics.as_deref(),
+                                format!("{} (cached)", fetched.source),
+                            ));
+                            self.lyrics_error = None;
+                            self.last_lyrics_line_idx = None;
+                        }
+                    }
+                    Ok(None) => {
+                        if self.current_track().is_some_and(|t| t.id == track_id) {
+                            self.active_lyrics = None;
+                            self.lyrics_error =
+                                Some("No lyrics found for this track on LRCLIB.".to_string());
+                        }
+                    }
+                    Err(err) => {
+                        if self.current_track().is_some_and(|t| t.id == track_id) {
+                            self.lyrics_error = Some(err);
+                        }
+                    }
+                }
             }
             Message::QueueDragStart(idx) => {
                 if idx < self.tracks.len() && self.current_index != Some(idx) {
@@ -576,6 +833,7 @@ impl RustuneApp {
                     self.active_started_at_ms = Some(now_epoch_ms());
                     self.status_message = format!("Playing {title} by {artist}");
                 }
+                return self.sync_lyrics_for_current_track(false);
             }
             Message::TogglePlayPause => {
                 let state = self.player.state();
@@ -600,6 +858,7 @@ impl RustuneApp {
                 let snap = self.player.snapshot();
                 self.record_active_play_event(snap.finished);
                 self.advance_track(false);
+                return self.sync_lyrics_for_current_track(false);
             }
             Message::PreviousTrack => {
                 self.record_active_play_event(false);
@@ -621,6 +880,7 @@ impl RustuneApp {
                         }
                     }
                 }
+                return self.sync_lyrics_for_current_track(false);
             }
             Message::CycleRepeat => {
                 self.repeat_mode = match self.repeat_mode {
@@ -632,21 +892,18 @@ impl RustuneApp {
             Message::SmartShuffle => {
                 let events = self.db.list_play_events(500).unwrap_or_default();
                 let now_ms = now_epoch_ms();
-                let shuffled = smart_shuffle(
+                let (shuffled, next_index) = shuffle_queue_preserving_current(
                     &self.tracks,
+                    self.current_index,
                     &events,
                     now_ms,
                     now_ms.unsigned_abs(),
-                    SmartShuffleConfig::default(),
                 );
                 self.tracks = shuffled;
-                self.search_results = self.tracks.clone();
-                self.current_index = if self.tracks.is_empty() {
-                    None
-                } else {
-                    Some(0)
-                };
-                self.seek_secs = 0.0;
+                if self.search_query.trim().is_empty() {
+                    self.search_results = self.tracks.clone();
+                }
+                self.current_index = next_index;
                 self.status_message =
                     "Queue shuffled (minimum 3 tracks between same artist).".to_string();
             }
@@ -1330,7 +1587,15 @@ impl RustuneApp {
         }
         let player_bar = self.view_player_bar(alpha);
 
-        let root = column![top_bar, middle, player_bar]
+        let mut root_col = column![top_bar];
+        if let Some(update) = &self.available_update {
+            if !self.update_banner_dismissed {
+                root_col = root_col.push(self.view_update_banner(update));
+            }
+        }
+        let root = root_col
+            .push(middle)
+            .push(player_bar)
             .spacing(12)
             .padding(Padding {
                 top: 10.0,
@@ -1346,6 +1611,41 @@ impl RustuneApp {
             .height(Length::Fill)
             .style(move |_| style::ambient_backdrop(p, ambient, self.performance_mode))
             .into()
+    }
+
+    fn view_update_banner<'a>(&'a self, update: &'a AppUpdateInfo) -> Element<'a, Message> {
+        let p = &self.palette;
+        let warning_text = format!(
+            "Update required: Rustune v{} is out (you are on v{}). Please update immediately.",
+            update.latest_version, update.current_version
+        );
+        let update_btn = button(text("Update Now").size(12))
+            .padding([5, 14])
+            .style(move |_, status| style::white_pill_button(status))
+            .on_press(Message::OpenUpdateReleaseUrl(update.release_url.clone()));
+
+        let dismiss_btn = button(text("Dismiss").size(12).color(p.text_secondary))
+            .padding([5, 10])
+            .style(move |_, status| style::icon_button(p, false, status))
+            .on_press(Message::DismissUpdateBanner);
+
+        container(
+            row![
+                text("UPDATE")
+                    .size(11)
+                    .color(Color::from_rgb(1.0, 0.78, 0.28)),
+                text(warning_text).size(13).color(p.text_primary),
+                Space::new().width(Length::Fill),
+                update_btn,
+                dismiss_btn,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 14])
+        .width(Length::Fill)
+        .style(move |_| style::update_warning_banner(p))
+        .into()
     }
 
     fn view_top_bar(&self) -> Element<'_, Message> {
@@ -1714,6 +2014,7 @@ impl RustuneApp {
             View::Downloads => self.view_downloads(),
             View::Artists => self.view_grouped(true),
             View::Formats => self.view_grouped(false),
+            View::Lyrics => self.view_lyrics(),
         };
 
         let status = text(&self.status_message).size(11).color(p.text_tertiary);
@@ -1735,6 +2036,200 @@ impl RustuneApp {
         .height(Length::Fill)
         .style(move |_| style::stage_panel(p, ambient, self.performance_mode))
         .into()
+    }
+
+    fn view_lyrics(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let Some(track) = self.current_track() else {
+            return container(
+                column![
+                    icons::lyrics(40.0, p.text_secondary),
+                    text("No track selected").size(18).color(p.text_primary),
+                    text("Play a track to view dynamic synced lyrics.")
+                        .size(13)
+                        .color(p.text_secondary),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into();
+        };
+
+        let is_loading = self.lyrics_loading_track_id.as_deref() == Some(track.id.as_str());
+        let source_badge = if let Some(lyrics) = &self.active_lyrics {
+            if !lyrics.synced_lines.is_empty() {
+                format!("Synced · {}", lyrics.source)
+            } else {
+                format!("Plain · {}", lyrics.source)
+            }
+        } else if is_loading {
+            "Searching LRCLIB...".to_string()
+        } else if self.offline_strict {
+            "Offline strict".to_string()
+        } else {
+            "Lyrics".to_string()
+        };
+
+        let mut header_right = row![container(text(source_badge).size(11))
+            .padding([4, 10])
+            .style(move |_| style::format_tag(p))]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if !self.offline_strict {
+            let refresh_label = if is_loading { "Loading..." } else { "Refresh" };
+            let mut refresh_btn = button(text(refresh_label).size(12))
+                .padding([6, 12])
+                .style(move |_, status| style::create_pill_button(p, status));
+            if !is_loading {
+                refresh_btn = refresh_btn.on_press(Message::RefreshLyrics);
+            }
+            header_right = header_right.push(refresh_btn);
+        }
+
+        header_right = header_right.push(
+            button(icons::close(16.0, p.text_secondary))
+                .padding(6)
+                .style(move |_, status| style::icon_button(p, false, status))
+                .on_press(Message::ToggleLyricsView),
+        );
+
+        let header = row![
+            column![
+                text(&track.title).size(22).color(p.text_primary),
+                text(&track.artist).size(13).color(p.text_secondary),
+            ]
+            .spacing(2),
+            Space::new().width(Length::Fill),
+            header_right,
+        ]
+        .align_y(Alignment::Center);
+
+        let body: Element<'_, Message> = if let Some(lyrics) = self
+            .active_lyrics
+            .as_ref()
+            .filter(|l| l.track_id == track.id)
+        {
+            if !lyrics.synced_lines.is_empty() {
+                let pos_ms = (self.seek_secs.max(0.0) * 1000.0) as u64;
+                let active_idx = lyrics::active_lrc_index(&lyrics.synced_lines, pos_ms);
+
+                let mut col = Column::new().spacing(8).padding([12, 8]);
+                for (idx, line) in lyrics.synced_lines.iter().enumerate() {
+                    let is_active = active_idx == Some(idx);
+                    let is_past = active_idx.is_some_and(|a| idx < a);
+                    let display_text = if line.text.is_empty() {
+                        "•••"
+                    } else {
+                        line.text.as_str()
+                    };
+                    let text_color = if is_active {
+                        p.text_primary
+                    } else if is_past {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.42)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.72)
+                    };
+                    let text_size = if is_active { 22 } else { 17 };
+                    let time_badge = lyrics::format_lrc_timestamp(line.time_ms);
+
+                    let line_row = row![
+                        text(display_text)
+                            .size(text_size)
+                            .color(text_color)
+                            .width(Length::Fill),
+                        text(time_badge).size(11).color(if is_active {
+                            p.accent
+                        } else {
+                            p.text_tertiary
+                        }),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center);
+
+                    let btn = button(line_row)
+                        .padding(if is_active { [14, 18] } else { [10, 18] })
+                        .width(Length::Fill)
+                        .style(move |_, status| style::lyric_line_button(p, is_active, status))
+                        .on_press(Message::SeekChanged(line.time_ms as f32 / 1000.0));
+                    col = col.push(btn);
+                }
+
+                scrollable(col)
+                    .id(self.lyrics_scroll_id.clone())
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .style(move |_, status| style::quiet_scrollable(p, status))
+                    .into()
+            } else {
+                let mut col = Column::new().spacing(10).padding([12, 16]);
+                for line in &lyrics.plain_lines {
+                    let display = if line.is_empty() { " " } else { line.as_str() };
+                    col = col.push(text(display).size(18).color(p.text_primary));
+                }
+                scrollable(col)
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .style(move |_, status| style::quiet_scrollable(p, status))
+                    .into()
+            }
+        } else if is_loading {
+            container(
+                column![
+                    icons::lyrics(36.0, p.accent),
+                    text("Fetching synced lyrics...")
+                        .size(16)
+                        .color(p.text_primary),
+                    text("Caching locally for offline playback.")
+                        .size(12)
+                        .color(p.text_secondary),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+        } else {
+            let msg = self
+                .lyrics_error
+                .as_deref()
+                .unwrap_or("No lyrics cached for this track yet.");
+            let mut empty_col = column![
+                icons::lyrics(36.0, p.text_secondary),
+                text(msg).size(14).color(p.text_secondary),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center);
+
+            if !self.offline_strict {
+                empty_col = empty_col.push(
+                    button(text("Fetch Lyrics").size(12))
+                        .padding([8, 16])
+                        .style(|_, status| style::white_pill_button(status))
+                        .on_press(Message::RefreshLyrics),
+                );
+            }
+
+            container(empty_col)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
+                .into()
+        };
+
+        column![header, body]
+            .spacing(16)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_home(&self) -> Element<'_, Message> {
@@ -3002,6 +3497,17 @@ impl RustuneApp {
             .width(Length::Fill);
 
         let right = row![
+            button(icons::lyrics(
+                17.0,
+                if self.view == View::Lyrics {
+                    p.accent
+                } else {
+                    p.text_secondary
+                }
+            ))
+            .padding(6)
+            .style(move |_, status| style::icon_button(p, self.view == View::Lyrics, status))
+            .on_press(Message::ToggleLyricsView),
             button(icons::queue(
                 17.0,
                 if self.show_queue {
@@ -3307,4 +3813,101 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Reorders the queue with Smart Shuffle while keeping the currently playing
+/// track pinned at index `0` so playback and metadata never jump.
+fn shuffle_queue_preserving_current(
+    tracks: &[Track],
+    current_index: Option<usize>,
+    events: &[PlayEvent],
+    now_ms: i64,
+    seed: u64,
+) -> (Vec<Track>, Option<usize>) {
+    if tracks.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    let Some(cur_idx) = current_index.filter(|&i| i < tracks.len()) else {
+        let shuffled = smart_shuffle(tracks, events, now_ms, seed, SmartShuffleConfig::default());
+        let next = if shuffled.is_empty() { None } else { Some(0) };
+        return (shuffled, next);
+    };
+
+    let current = tracks[cur_idx].clone();
+    let remaining: Vec<Track> = tracks
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != cur_idx)
+        .map(|(_, t)| t.clone())
+        .collect();
+
+    let shuffled_rest = smart_shuffle(
+        &remaining,
+        events,
+        now_ms,
+        seed,
+        SmartShuffleConfig::default(),
+    );
+
+    let mut result = Vec::with_capacity(tracks.len());
+    result.push(current);
+    result.extend(shuffled_rest);
+    (result, Some(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(id: &str, artist: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: format!("Title {id}"),
+            artist: artist.to_string(),
+            artists: vec![artist.to_string()],
+            album: None,
+            genre: None,
+            file_path: format!("{id}.mp3"),
+            duration_ms: 180_000,
+            file_size_bytes: 0,
+            modified_at_ms: 0,
+            format: "mp3".to_string(),
+            content_hash: None,
+            added_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn shuffle_preserves_currently_playing_track_and_reorders_queue() {
+        let tracks = vec![
+            sample_track("t1", "Artist A"),
+            sample_track("t2", "Artist B"),
+            sample_track("t3", "Artist C"),
+            sample_track("t4", "Artist D"),
+            sample_track("t5", "Artist E"),
+        ];
+
+        let (shuffled, next_idx) =
+            shuffle_queue_preserving_current(&tracks, Some(2), &[], 1000, 42);
+        assert_eq!(next_idx, Some(0));
+        assert_eq!(shuffled.len(), tracks.len());
+        assert_eq!(shuffled[0].id, "t3");
+
+        let mut ids: Vec<&str> = shuffled.iter().map(|t| t.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["t1", "t2", "t3", "t4", "t5"]);
+    }
+
+    #[test]
+    fn shuffle_handles_empty_and_none_current_index() {
+        let (empty, idx) = shuffle_queue_preserving_current(&[], Some(0), &[], 1000, 1);
+        assert!(empty.is_empty());
+        assert_eq!(idx, None);
+
+        let tracks = vec![sample_track("t1", "A"), sample_track("t2", "B")];
+        let (shuffled, idx) = shuffle_queue_preserving_current(&tracks, None, &[], 1000, 7);
+        assert_eq!(shuffled.len(), 2);
+        assert_eq!(idx, Some(0));
+    }
 }

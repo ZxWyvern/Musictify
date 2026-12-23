@@ -249,6 +249,20 @@ pub fn format_tag(p: &Palette) -> container::Style {
     }
 }
 
+/// High-contrast global warning banner for available app updates.
+pub fn update_warning_banner(p: &Palette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.22, 0.14, 0.03, 0.90))),
+        border: Border {
+            color: Color::from_rgba(1.0, 0.74, 0.24, 0.55),
+            width: 1.0,
+            radius: p.radius_surface.into(),
+        },
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Button styles
 // ---------------------------------------------------------------------------
@@ -326,6 +340,50 @@ pub fn circle_surface_button(p: &Palette, active: bool, status: button::Status) 
             color: Color::from_rgba(0.0, 0.0, 0.0, 0.16),
             offset: iced::Vector::new(0.0, 4.0),
             blur_radius: 12.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Dynamic synced lyric line button (glowing frosted highlight when active).
+pub fn lyric_line_button(p: &Palette, is_active: bool, status: button::Status) -> button::Style {
+    let bg = if is_active {
+        Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.22)
+    } else {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => SURFACE_HOVER,
+            _ => Color::TRANSPARENT,
+        }
+    };
+    let border = if is_active {
+        Border {
+            color: Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.55),
+            width: 1.0,
+            radius: p.radius_surface.into(),
+        }
+    } else {
+        Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: p.radius_surface.into(),
+        }
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: if is_active {
+            p.text_primary
+        } else {
+            p.text_secondary
+        },
+        border,
+        shadow: if is_active {
+            Shadow {
+                color: Color::from_rgba(p.accent.r, p.accent.g, p.accent.b, 0.24),
+                offset: iced::Vector::new(0.0, 6.0),
+                blur_radius: 18.0,
+            }
+        } else {
+            Shadow::default()
         },
         ..Default::default()
     }

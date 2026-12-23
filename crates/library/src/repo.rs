@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use rustune_core::normalizer::split_artists;
 use rustune_core::{
     CoreError, CoreResult, DownloadItem, LibraryStore, PlayEvent, Playlist, PlaylistSource, Track,
@@ -9,6 +9,16 @@ use rustune_core::{
 
 use crate::db::LibraryDb;
 use crate::error::LibraryError;
+
+/// Cached lyrics record stored in SQLite for offline playback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackLyrics {
+    pub track_id: String,
+    pub synced_lrc: Option<String>,
+    pub plain_lyrics: Option<String>,
+    pub source: String,
+    pub fetched_at_ms: i64,
+}
 
 impl LibraryDb {
     /// Inserts or updates a track and synchronizes its normalized `track_artists` rows.
@@ -361,6 +371,51 @@ impl LibraryDb {
             upsert_track_tx(&tx, track)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads cached lyrics for `track_id`, if present.
+    pub fn get_track_lyrics(&self, track_id: &str) -> Result<Option<TrackLyrics>, LibraryError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT track_id, synced_lrc, plain_lyrics, source, fetched_at_ms
+             FROM track_lyrics
+             WHERE track_id = ?1",
+            params![track_id],
+            |row| {
+                Ok(TrackLyrics {
+                    track_id: row.get(0)?,
+                    synced_lrc: row.get(1)?,
+                    plain_lyrics: row.get(2)?,
+                    source: row.get(3)?,
+                    fetched_at_ms: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Caches synced and/or plain lyrics for `track_id` for offline use.
+    pub fn upsert_track_lyrics(
+        &self,
+        track_id: &str,
+        synced_lrc: Option<&str>,
+        plain_lyrics: Option<&str>,
+        source: &str,
+        fetched_at_ms: i64,
+    ) -> Result<(), LibraryError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO track_lyrics (track_id, synced_lrc, plain_lyrics, source, fetched_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(track_id) DO UPDATE SET
+                 synced_lrc = excluded.synced_lrc,
+                 plain_lyrics = excluded.plain_lyrics,
+                 source = excluded.source,
+                 fetched_at_ms = excluded.fetched_at_ms",
+            params![track_id, synced_lrc, plain_lyrics, source, fetched_at_ms],
+        )?;
         Ok(())
     }
 }

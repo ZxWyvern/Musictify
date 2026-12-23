@@ -23,6 +23,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: include_str!("../migrations/0002_add_track_genre.sql"),
     },
+    Migration {
+        version: 3,
+        sql: include_str!("../migrations/0003_add_track_lyrics.sql"),
+    },
 ];
 
 /// Thread-safe handle to the SQLite library database (WAL + FTS5).

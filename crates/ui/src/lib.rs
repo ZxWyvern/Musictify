@@ -11,11 +11,13 @@ pub mod icons;
 pub mod import_progress;
 #[cfg(feature = "gui")]
 pub mod importer;
+pub mod lyrics;
 #[cfg(feature = "gui")]
 pub mod settings;
 #[cfg(feature = "gui")]
 pub mod style;
 pub mod theme;
+pub mod updater;
 #[cfg(feature = "gui")]
 pub mod window_icon;
 

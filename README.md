@@ -4,11 +4,11 @@ An **offline-first**, Spotify-style desktop music player with **glassmorphism** 
 
 Play, organize, search, and analyze your local music collection completely offline with zero telemetry and zero audio stutter. When online, optionally import and archive playlists from YouTube Music via a user-consented, SHA-256-verified `yt-dlp` sidecar.
 
-> **Repository:** <https://github.com/ZxWyvern/Rustune> · **Version:** `v0.1.2` · **Target Platform:** Windows 11 (Linux CLI available now; full Linux desktop port follows after `v1.0`) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
+> **Repository:** <https://github.com/ZxWyvern/Rustune> · **Version:** `v0.1.3` · **Target Platform:** Windows 11 (Linux CLI available now; full Linux desktop port follows after `v1.0`) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
 
 ---
 
-## What Works Right Now (`v0.1.2`)
+## What Works Right Now (`v0.1.3`)
 
 - **Liquid-glass GUI (`iced 0.14`)** — Frameless window with a custom title bar, translucent borderless panels, SVG icons, and a three-region layout: Your Library, main stage, and a toggleable Queue, plus a floating player bar. Run with `rustune-gui`.
 - **Theme hot reload** — Toggle *Hot reload* in the top bar to create `rustune_theme.json`. Colors, glass opacity, and corner radii update live on save. Invalid edits are reported and the last valid theme stays active.
@@ -16,7 +16,9 @@ Play, organize, search, and analyze your local music collection completely offli
 - **Queue and playback** — Live seek bar, auto-advance with Off/All/One repeat, drag-and-drop queue reordering, and smart shuffle.
 - **Playlists** — Create, rename, delete, open to see the tracks, play a whole playlist or a single track, and remove tracks. Deleting a track from Search removes it from the library, every playlist, and play history. Audio files on disk are never deleted. Destructive actions need a second confirm click.
 - **Rich local metadata (`lofty 0.26`)** — Parallel folder scanning with normalized tags including `genre`, plus fallback to `yt-dlp` `.info.json` sidecar metadata. Supports `mp3`, `flac`, `opus`, `m4a`, and `ogg`; legacy `.webm` tracks are ignored because the native decoder has no Opus support.
-- **SQLite WAL + FTS5 library (migrations v1-v2)** — Fast prefix search across tracks, artists, and albums with safe, versioned schema migrations.
+- **SQLite WAL + FTS5 library (migrations v1-v3)** — Fast prefix search across tracks, artists, and albums with safe, versioned schema migrations, plus local `track_lyrics` caching.
+- **Dynamic synced lyrics (LRCLIB + local `.lrc`)** — Automatically fetches timestamped lyrics when Online and caches them to SQLite for offline playback, with active-line highlighting, auto-scroll, and click-to-seek.
+- **Global app update alert** — Checks GitHub Releases when Online (and via `rustune check-update --online`) and displays a prominent update warning banner on older versions.
 - **YouTube import via verified `yt-dlp` sidecar** — Paste a track or playlist URL on the Downloads page. Rustune can download `yt-dlp` from official GitHub Releases, verify it against `SHA2-256SUMS`, keep a `.bak` for rollback, and update it later. Audio is saved as native AAC/`m4a` by video ID (sources without a decodable AAC track fail with a clear error instead of silently falling back to `.webm`), and titles, artists, and durations are read from `yt-dlp` metadata. The Downloads page shows per-song progress with title, status, progress bar, bytes, speed/ETA, and per-item errors. Needs explicit consent and Offline Strict turned off. No `ffmpeg` required. GUI preferences (library roots, download folder, consent, Offline Strict) persist in `rustune_settings.json`.
 - **Portable playlists & backups** — Export/import `.m3u8` playlists and full `.musicbak` library backup/restore bundles (CLI).
 - **Listening analytics & smart shuffle** — Local play history, time summaries, top charts, **Listening Clock** (24h UTC activity histogram), **Daily Streak**, and artist-separated Smart Shuffle.

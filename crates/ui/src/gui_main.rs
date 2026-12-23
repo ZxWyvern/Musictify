@@ -10,7 +10,7 @@ use rustune_ui::gui::RustuneApp;
 use rustune_ui::window_icon;
 
 fn main() -> iced::Result {
-    iced::application(RustuneApp::new, RustuneApp::update, RustuneApp::view)
+    iced::application(RustuneApp::boot, RustuneApp::update, RustuneApp::view)
         .title(RustuneApp::title)
         .theme(RustuneApp::theme)
         .subscription(RustuneApp::subscription)

@@ -16,6 +16,7 @@ pub use db::{LibraryDb, Migration, MIGRATIONS};
 pub use error::LibraryError;
 pub use m3u8::{export_m3u8, match_m3u8_to_library, parse_m3u8, M3u8Entry, M3u8ImportReport};
 pub use metadata::{read_audio_metadata, read_yt_dlp_sidecar_metadata, AudioMetadata};
+pub use repo::TrackLyrics;
 pub use scanner::{scan_directory, ScanSummary, SUPPORTED_EXTENSIONS};
 
 #[cfg(test)]
@@ -51,7 +52,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("library.db");
         let db = LibraryDb::open(&db_path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), 3);
 
         let mut track = sample_track("t1", "One More Time", "Daft Punk", "daft.flac");
         track.genre = Some("Electronic".to_string());
@@ -59,20 +60,35 @@ mod tests {
         let loaded = db.list_tracks(0, 10).unwrap();
         assert_eq!(loaded[0].genre.as_deref(), Some("Electronic"));
 
+        db.upsert_track_lyrics(
+            "t1",
+            Some("[00:12.00]One more time"),
+            Some("One more time"),
+            "lrclib",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let cached = db.get_track_lyrics("t1").unwrap().expect("cached lyrics");
+        assert_eq!(
+            cached.synced_lrc.as_deref(),
+            Some("[00:12.00]One more time")
+        );
+        assert_eq!(cached.source, "lrclib");
+
         let bad_migration = [Migration {
-            version: 3,
+            version: 4,
             sql: "INVALID SQL SYNTAX THAT MUST FAIL;",
         }];
         let err = db.run_migrations(&bad_migration);
         assert!(err.is_err());
 
-        let backup_path = Path::new(&format!("{}.bak.3", db_path.display())).to_path_buf();
+        let backup_path = Path::new(&format!("{}.bak.4", db_path.display())).to_path_buf();
         assert!(
             backup_path.exists(),
             "expected migration backup at {}",
             backup_path.display()
         );
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), 3);
     }
 
     #[test]
