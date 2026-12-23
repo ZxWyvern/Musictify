@@ -5,7 +5,6 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-chrono.workspace = true
 musictify-core.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true

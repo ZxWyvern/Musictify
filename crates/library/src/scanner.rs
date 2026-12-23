@@ -1,7 +1,6 @@
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
 use musictify_core::normalizer::{normalize_artist_name, split_artists};
 use musictify_core::Track;
 use rayon::prelude::*;
@@ -37,7 +36,10 @@ pub fn scan_directory(db: &LibraryDb, root_dir: &Path) -> Result<ScanSummary, Li
     }
 
     let existing = db.load_indexed_file_stamps()?;
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
 
     let candidate_paths: Vec<_> = WalkDir::new(root_dir)
         .follow_links(false)

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
 use musictify_core::normalizer::split_artists;
 use musictify_core::{
     CoreError, CoreResult, DownloadItem, LibraryStore, PlayEvent, Playlist, PlaylistSource, Track,
@@ -118,7 +118,10 @@ impl LibraryDb {
             params![playlist_id],
             |r| r.get(0),
         )?;
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         conn.execute(
             "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
