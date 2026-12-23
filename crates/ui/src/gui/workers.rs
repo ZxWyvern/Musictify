@@ -73,25 +73,65 @@ impl RustuneApp {
             return Task::none();
         };
 
-        if !force_refresh {
-            if self
+        if !force_refresh
+            && self
                 .active_lyrics
                 .as_ref()
                 .is_some_and(|l| l.track_id == track.id)
-            {
-                return Task::none();
-            }
+        {
+            return Task::none();
+        }
 
+        self.fetch_lyrics_for_track(track, force_refresh, true)
+    }
+
+    pub(super) fn fetch_lyrics_for_track_id(
+        &mut self,
+        track_id: &str,
+        force_refresh: bool,
+    ) -> Task<Message> {
+        let Some(track) = self
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .cloned()
+            .or_else(|| {
+                self.db
+                    .list_tracks(0, 500)
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|t| t.id == track_id))
+            })
+        else {
+            return Task::none();
+        };
+
+        let is_current = self.current_track().is_some_and(|t| t.id == track.id);
+        self.fetch_lyrics_for_track(track, force_refresh, is_current)
+    }
+
+    fn fetch_lyrics_for_track(
+        &mut self,
+        track: rustune_core::Track,
+        force_refresh: bool,
+        is_current: bool,
+    ) -> Task<Message> {
+        if !force_refresh {
             if let Ok(Some(cached)) = self.db.get_track_lyrics(&track.id) {
-                self.active_lyrics = Some(lyrics::build_lyrics_data(
-                    track.id,
-                    cached.synced_lrc.as_deref(),
-                    cached.plain_lyrics.as_deref(),
-                    format!("{} (cached)", cached.source),
-                ));
-                self.lyrics_error = None;
-                self.last_lyrics_line_idx = None;
-                return Task::none();
+                if cached.synced_lrc.is_some() || cached.plain_lyrics.is_some() {
+                    self.cached_lyrics_track_ids.insert(track.id.clone());
+                    self.failed_lyrics_track_ids.remove(&track.id);
+                    if is_current {
+                        self.active_lyrics = Some(lyrics::build_lyrics_data(
+                            track.id,
+                            cached.synced_lrc.as_deref(),
+                            cached.plain_lyrics.as_deref(),
+                            format!("{} (cached)", cached.source),
+                        ));
+                        self.lyrics_error = None;
+                        self.last_lyrics_line_idx = None;
+                    }
+                    return Task::none();
+                }
             }
 
             let roots = settings::collect_roots(&self.settings_snapshot());
@@ -104,39 +144,57 @@ impl RustuneApp {
                         &local.source,
                         now_epoch_ms(),
                     );
-                    self.active_lyrics = Some(lyrics::build_lyrics_data(
-                        track.id,
-                        local.synced_lrc.as_deref(),
-                        local.plain_lyrics.as_deref(),
-                        local.source,
-                    ));
-                    self.lyrics_error = None;
-                    self.last_lyrics_line_idx = None;
+                    self.cached_lyrics_track_ids.insert(track.id.clone());
+                    self.failed_lyrics_track_ids.remove(&track.id);
+                    if is_current {
+                        self.active_lyrics = Some(lyrics::build_lyrics_data(
+                            track.id,
+                            local.synced_lrc.as_deref(),
+                            local.plain_lyrics.as_deref(),
+                            local.source,
+                        ));
+                        self.lyrics_error = None;
+                        self.last_lyrics_line_idx = None;
+                    }
                     return Task::none();
                 }
             }
         }
 
         if self.offline_strict {
-            if !force_refresh {
+            if !self.cached_lyrics_track_ids.contains(&track.id) {
+                self.failed_lyrics_track_ids.insert(track.id.clone());
+            }
+            if is_current {
+                if !force_refresh {
+                    self.active_lyrics = None;
+                }
+                self.lyrics_error = Some(
+                    "Lyrics not cached yet. Switch to Online to download automatically."
+                        .to_string(),
+                );
+                self.last_lyrics_line_idx = None;
+            }
+            self.status_message = format!(
+                "Failed to fetch lyrics for \"{}\": Offline strict is enabled.",
+                track.title
+            );
+            return Task::none();
+        }
+
+        if self.lyrics_fetching_track_ids.contains(&track.id) {
+            return Task::none();
+        }
+
+        self.lyrics_fetching_track_ids.insert(track.id.clone());
+        self.failed_lyrics_track_ids.remove(&track.id);
+        self.status_message = format!("Downloading lyrics for \"{}\"...", track.title);
+        if is_current {
+            self.lyrics_error = None;
+            self.last_lyrics_line_idx = None;
+            if force_refresh {
                 self.active_lyrics = None;
             }
-            self.lyrics_error = Some(
-                "Lyrics not cached yet. Switch to Online to download automatically.".to_string(),
-            );
-            self.last_lyrics_line_idx = None;
-            return Task::none();
-        }
-
-        if self.lyrics_loading_track_id.as_deref() == Some(track.id.as_str()) {
-            return Task::none();
-        }
-
-        self.lyrics_loading_track_id = Some(track.id.clone());
-        self.lyrics_error = None;
-        self.last_lyrics_line_idx = None;
-        if force_refresh {
-            self.active_lyrics = None;
         }
 
         let track_id = track.id.clone();

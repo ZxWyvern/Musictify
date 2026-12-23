@@ -4,13 +4,13 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     button, column, container, row, rule, scrollable, text, text_input, Column, Space,
 };
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::gui_helpers::{format_duration_ms, monogram};
 use crate::icons;
 use crate::style;
 
-use super::sidebars::delete_control;
+use super::sidebars::{delete_control, lyrics_download_button, lyrics_status_badge};
 use super::{Message, RustuneApp};
 
 impl RustuneApp {
@@ -119,6 +119,8 @@ impl RustuneApp {
                             let mono = monogram(&track.title);
                             let remove_pl = pid_rows.clone();
                             let remove_track = track.id.clone();
+                            let lyrics_status = self.track_lyrics_status(&track.id);
+                            let dl_lyrics_btn = lyrics_download_button(p, &track.id, lyrics_status);
                             col.push(
                                 row![
                                     button(
@@ -148,6 +150,7 @@ impl RustuneApp {
                                                 .size(12)
                                                 .color(p.text_secondary)
                                                 .width(Length::FillPortion(3)),
+                                            lyrics_status_badge(p, lyrics_status),
                                             container(text(fmt).size(10).color(p.text_secondary))
                                                 .padding([2, 6])
                                                 .style(move |_| style::format_tag(p)),
@@ -166,6 +169,7 @@ impl RustuneApp {
                                     .on_press(
                                         Message::PlayTrackFromPlaylist(pid_rows.clone(), idx)
                                     ),
+                                    dl_lyrics_btn,
                                     button(
                                         container(icons::close(14.0, p.text_secondary))
                                             .width(Length::Fill)
@@ -184,10 +188,13 @@ impl RustuneApp {
                             )
                         },
                     );
-                    scrollable(list)
-                        .height(Length::Fill)
-                        .style(move |_, status| style::quiet_scrollable(p, status))
-                        .into()
+                    scrollable(container(list).padding(Padding {
+                        right: 16.0,
+                        ..Default::default()
+                    }))
+                    .height(Length::Fill)
+                    .style(move |_, status| style::quiet_scrollable(p, status))
+                    .into()
                 };
 
                 return column![
@@ -299,10 +306,13 @@ impl RustuneApp {
                             .align_y(Alignment::Center),
                         )
                     });
-            scrollable(col)
-                .height(Length::Fill)
-                .style(move |_, status| style::quiet_scrollable(p, status))
-                .into()
+            scrollable(container(col).padding(Padding {
+                right: 16.0,
+                ..Default::default()
+            }))
+            .height(Length::Fill)
+            .style(move |_, status| style::quiet_scrollable(p, status))
+            .into()
         };
 
         column![

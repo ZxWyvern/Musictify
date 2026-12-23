@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -574,6 +574,22 @@ impl LibraryDb {
             params![track_id, synced_lrc, plain_lyrics, source, fetched_at_ms],
         )?;
         Ok(())
+    }
+
+    /// Returns the set of `track_id`s that currently have cached synced or plain lyrics.
+    pub fn list_cached_lyrics_track_ids(&self) -> Result<HashSet<String>, LibraryError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT track_id
+             FROM track_lyrics
+             WHERE synced_lrc IS NOT NULL OR plain_lyrics IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = HashSet::new();
+        for id in rows {
+            ids.insert(id?);
+        }
+        Ok(ids)
     }
 
     /// Looks up an existing track by its YouTube video ID (`F-14` deduplication).

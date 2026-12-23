@@ -6,14 +6,18 @@ use iced::{Alignment, Color, Element, Length};
 use rustune_audio::PlaybackState;
 use rustune_core::RepeatMode;
 
-use crate::gui_helpers::{format_duration_ms, monogram, truncate_label};
+use crate::gui_helpers::{format_duration_ms, monogram, truncate_label, ResponsiveLayout};
 use crate::icons;
 use crate::style;
 
 use super::{Message, RustuneApp, View};
 
 impl RustuneApp {
-    pub(super) fn view_player_bar(&self, alpha: f32) -> Element<'_, Message> {
+    pub(super) fn view_player_bar(
+        &self,
+        alpha: f32,
+        layout: &ResponsiveLayout,
+    ) -> Element<'_, Message> {
         let p = &self.palette;
         let (title, artist, max_secs, mono) = match self.current_track() {
             Some(t) => (
@@ -42,18 +46,23 @@ impl RustuneApp {
             );
         }
 
-        let left = row![
-            container(text(mono).size(15).color(Color::WHITE))
-                .width(Length::Fixed(48.0))
-                .height(Length::Fixed(48.0))
-                .align_x(Horizontal::Center)
-                .align_y(Vertical::Center)
-                .style(move |_| style::cover_tile(sleeve_bg, 6.0)),
-            track_info,
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .width(Length::Fixed(260.0));
+        let cover_box = container(text(mono).size(15).color(Color::WHITE))
+            .width(Length::Fixed(48.0))
+            .height(Length::Fixed(48.0))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .style(move |_| style::cover_tile(sleeve_bg, 6.0));
+
+        let left = if layout.show_player_track_text {
+            row![cover_box, track_info]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .width(Length::Fixed(layout.player_left_width))
+        } else {
+            row![cover_box]
+                .align_y(Alignment::Center)
+                .width(Length::Fixed(layout.player_left_width))
+        };
 
         let play_btn = button(if is_playing {
             icons::pause(16.0, Color::BLACK)
@@ -118,7 +127,7 @@ impl RustuneApp {
             .align_x(Alignment::Center)
             .width(Length::Fill);
 
-        let right = row![
+        let mut right_row = row![
             button(icons::lyrics(
                 17.0,
                 if self.view == View::Lyrics {
@@ -145,18 +154,29 @@ impl RustuneApp {
                 .padding(6)
                 .style(move |_, status| style::icon_button(p, false, status))
                 .on_press(Message::ToggleMute),
-            slider(0.0..=1.0, self.volume, Message::VolumeChanged)
-                .step(0.01_f32)
-                .style(move |_, status| style::spotify_slider(p, status))
-                .width(Length::Fixed(96.0)),
         ]
         .spacing(6)
         .align_y(Alignment::Center)
-        .width(Length::Fixed(200.0));
+        .width(Length::Fixed(layout.player_right_width));
+
+        if layout.show_player_volume_slider {
+            right_row = right_row.push(
+                slider(0.0..=1.0, self.volume, Message::VolumeChanged)
+                    .step(0.01_f32)
+                    .style(move |_, status| style::spotify_slider(p, status))
+                    .width(Length::Fixed(96.0)),
+            );
+        }
+
+        let bar_spacing = if layout.show_player_volume_slider {
+            14
+        } else {
+            8
+        };
 
         container(
-            row![left, center, right]
-                .spacing(20)
+            row![left, center, right_row]
+                .spacing(bar_spacing)
                 .padding([6, 12])
                 .align_y(Alignment::Center),
         )

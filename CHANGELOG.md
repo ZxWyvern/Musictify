@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-23
 
 ### Added
 
@@ -21,11 +21,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Phase 4 (Experimental Sync & Local Charts):**
   - `rustune-sync` experimental YouTube Music cookie authentication stored in the OS Keyring (`music.youtube.com` and `.youtube.com` domains only) with GUI cookie management and playlist sync action (`F-17`, `F-18`).
   - Top Artists and Top Tracks charts in the `rustune-gui` *Listening* dashboard.
-- **Phase 5 Additions (Telemetry & Polish):**
-  - Listening Clock (24h UTC activity histogram) and Current/Longest Daily Streak analytics (`rustune-stats`) surfaced in `rustune-gui`.
+- **Phase 5 Additions (Telemetry, Visuals & Polish):**
+  - Listening Clock (24h UTC activity histogram), Current/Longest Daily Streak analytics (`rustune-stats`), and exportable XML-escaped SVG **Recap Card** (`rustune_ui::recap`) on the *Listening* dashboard.
   - Live audio path & lock-free ring buffer underrun telemetry card in the *Listening* view (`snap.underruns`).
-  - Manual Performance Mode toggle in `rustune-gui` to disable ambient palette gradients.
+  - Real translucent glass window (`transparent: true` + Windows Acrylic `SetWindowCompositionAttribute` backdrop + Win11 rounded corners), `64×64` cover-art dominant ambient color extraction with WCAG contrast-safe scrims, and automatic (`< 45 FPS` over 5s) Performance Mode trigger alongside the manual override.
+  - Flexible frameless window resizing (`420×320` min size, edge/corner `drag_resize` handles, responsive sidebars/player bar) and stationary left-anchored top search bar (`SEARCH_BAR_FIXED_WIDTH`).
   - ReplayGain track loudness normalization (`F-09`) wired end-to-end: `lofty` `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_TRACK_PEAK` tag lookup (`rustune-library`), true-peak headroom scaling (`rustune-audio`), and persistent `rustune-gui` toggle with immediate live playback updates.
+  - Multi-API lyrics fallback waterfall (**LRCLIB** → **NetEase Cloud Music** → **Karalyr** → **Lyrics.ovh**) with YouTube/yt-dlp title cleanup, per-track `Lyrics` / `No lyrics` / `Fetching...` / `Failed to fetch` badges, and per-row lyrics download buttons in Playlists, Search, Artists, and Genres.
+- **Audio & Library Robustness (Audit P1/P2):**
+  - Decomposed monolithic `gui.rs` (5,358 lines) into 18 cohesive submodules under `crates/ui/src/gui/`.
+  - Added automated workspace architecture & security boundary tests in `crates/ui/tests/architecture.rs`.
+  - Speaker-layout-aware multichannel-to-stereo downmix and audio stress/shutdown tests in `rustune-audio`.
+  - Bounded `yt-dlp` subprocess output (`MAX_SUBPROCESS_OUTPUT_BYTES = 2 MiB`/stream), queue `seen_ids` retry cleanup, bounded scanner batching (`SCANNER_BATCH_SIZE = 250`), streaming SHA-256 `content_hash`, and `v1`–`v4` migration compatibility tests.
 - **Release Integrity (Audit P3):**
   - Added GitHub artifact build provenance attestations (`actions/attest-build-provenance@v2`) in `.github/workflows/release.yml` alongside `SHA256SUMS.txt`.
   - Clarified release artifact labels between the Windows x64 Desktop GUI + CLI portable ZIP and the Linux x64 CLI-only tarball.
@@ -42,7 +49,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 - **Verified in CI (`windows-latest` & `ubuntu-latest`):** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (default features), `cargo deny check`, and `cargo audit`.
 - **Built in Release Workflow:** Windows x64 GUI + CLI (`--features "gui,hardware-audio"`) and Linux x64 CLI (`rustune`).
-- **Upcoming / Deferred (not yet in `0.2.0`):** `F-02` Gapless playback, Recap Card export, OS-native Mica/Acrylic (`window-vibrancy`) & automatic `< 45 FPS` Performance Mode trigger, OS-native SMTC/MPRIS & system tray icon, `64x64` cover-art color extraction, and full 15,000-track / 8-hour hardware reference machine KPI & `<= 250 MB` RAM audit (`docs/benchmarks.md`).
+- **Upcoming / Deferred (post-`0.2.0`):** `F-02` Gapless playback, OS-native SMTC/MPRIS & system tray icon, Linux desktop GUI packaging, and full 15,000-track / 8-hour hardware reference machine KPI & `<= 250 MB` active RAM benchmark (`docs/benchmarks.md`; dev debug GUI measured at `118.91 MB` Task Manager Private Working Set).
 
 ---
 

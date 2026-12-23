@@ -31,7 +31,7 @@ flowchart LR
 | **Phase 2** | `v0.2` | `F-10`–`F-16`, `F-19`, v4 `yt_video_id` dedup | **Implemented** (Windows-first GUI + core queue/sidecar tests in CI) | First-run consent gate; SHA-256 verified `yt-dlp` sidecar (300s timeout); 3 parallel downloads with 0 audio stutter; deduplication by `yt_video_id` |
 | **Phase 3** | `v0.3` | `F-07`, `F-20`–`F-26`, `.musicbak`, focused media keys | **Implemented** (OS SMTC/MPRIS & native tray icon remain **Future / Deferred**) | Auto-organization by artist/genre; bulk tag editor; Smart Shuffle; hardened portable backup restore; media keys & tray working |
 | **Phase 4** | `v0.4` | `F-17`, `F-18`, play history, time summaries, top charts | **Implemented / Experimental** (`F-17`/`F-18` cookie auth experimental via OS Keyring) | Experimental cookie auth in OS Keyring only; incremental playlist sync; local play recording & dashboard |
-| **Phase 5** | `v1.0` | Listening Clock/Streak, underrun telemetry, manual Performance Mode, synced lyrics, self-updater, `F-09` ReplayGain; Recap Card, `window-vibrancy`, RAM audit | **In Progress** (Clock/Streak, telemetry, manual Performance Mode, lyrics, updater, `F-09` ReplayGain **Implemented**; Recap Card, Mica/auto-FPS, 8h/`<= 250 MB` hardware audit **Pending**) | Full §8 KPI & `<= 250 MB` active RAM audit passed on discrete + integrated GPU Windows 11 reference machines |
+| **Phase 5** | `v1.0` | Listening Clock/Streak, underrun telemetry, Performance Mode (auto `< 45 FPS` + manual), multi-API synced lyrics, self-updater, `F-09` ReplayGain, SVG Recap Card, `64x64` ambient color, Windows Acrylic blur; 8h/`<= 250 MB` HW audit | **Mostly Implemented** (Clock/Streak, Recap Card, telemetry, Acrylic blur, `64x64` color, auto/manual Performance Mode, lyrics, updater, `F-09` ReplayGain **Implemented**; 8h/15k reference HW audit **Pending**) | Full §8 KPI & `<= 250 MB` active RAM audit passed on discrete + integrated GPU Windows 11 reference machines |
 
 ---
 
@@ -85,8 +85,7 @@ flowchart LR
 ## Explicitly Deferred (Post-`v1.0`)
 
 - **`F-27` Smooth Flow** and **`F-28` Genre Enrichment** — P2, open for community PRs after `v1.0`.
-- **Full Linux desktop GUI port** (GUI packaging, MPRIS DBus backend, system tray) and **macOS port** (`apple-native` keyring compiles, no CI/release artifacts yet).
+- **Linux desktop GUI port** (GUI packaging, MPRIS DBus backend, system tray) and **macOS port** (`apple-native` keyring compiles, no CI/release artifacts yet).
 - **Native OS SMTC / System Tray Icon** (`rustune-platform` currently provides `NoopMediaController` + `TrayState`; focused keyboard media keys work in GUI).
-- **OS compositor Mica / Acrylic (`window-vibrancy`)**, **`64x64` cover-art color extraction**, and **automatic `< 45 FPS` Performance Mode fallback** (manual Performance Mode toggle and palette tinting ship now).
 - **Pure Rust YouTube downloader** — experimental fallback only; `yt-dlp` sidecar remains primary.
 - **Mobile apps**, social features, accounts, and cloud sync — non-goals.

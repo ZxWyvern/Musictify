@@ -56,7 +56,7 @@ To meet the **zero audio stutter (`0`)** invariant even while downloading 3 trac
 ```mermaid
 flowchart LR
     subgraph UI_T["UI Thread (Iced / wgpu — Windows-first)"]
-        UI["Render Shell & Controls\n(translucent glass surfaces; Mica/Acrylic planned)"]
+        UI["Render Shell & Controls\n(translucent glass + Win32 Acrylic blur)"]
     end
 
     subgraph AUDIO_T["Real-Time Audio Thread (NO tokio)"]

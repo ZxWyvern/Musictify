@@ -88,10 +88,17 @@ impl RustuneApp {
             Message::RefreshLyrics => {
                 return self.sync_lyrics_for_current_track(true);
             }
+            Message::FetchTrackLyrics(track_id) => {
+                return self.fetch_lyrics_for_track_id(&track_id, true);
+            }
             Message::LyricsFetched(track_id, result) => {
-                if self.lyrics_loading_track_id.as_deref() == Some(track_id.as_str()) {
-                    self.lyrics_loading_track_id = None;
-                }
+                self.lyrics_fetching_track_ids.remove(&track_id);
+                let track_title = self
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == track_id)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| "track".to_string());
                 match result {
                     Ok(Some(fetched)) => {
                         let _ = self.db.upsert_track_lyrics(
@@ -100,6 +107,12 @@ impl RustuneApp {
                             fetched.plain_lyrics.as_deref(),
                             &fetched.source,
                             now_epoch_ms(),
+                        );
+                        self.cached_lyrics_track_ids.insert(track_id.clone());
+                        self.failed_lyrics_track_ids.remove(&track_id);
+                        self.status_message = format!(
+                            "Lyrics cached for \"{}\" ({}).",
+                            track_title, fetched.source
                         );
                         if self.current_track().is_some_and(|t| t.id == track_id) {
                             self.active_lyrics = Some(lyrics::build_lyrics_data(
@@ -113,6 +126,11 @@ impl RustuneApp {
                         }
                     }
                     Ok(None) => {
+                        if !self.cached_lyrics_track_ids.contains(&track_id) {
+                            self.failed_lyrics_track_ids.insert(track_id.clone());
+                        }
+                        self.status_message =
+                            format!("Failed to fetch lyrics for \"{track_title}\": not found.");
                         if self.current_track().is_some_and(|t| t.id == track_id) {
                             self.active_lyrics = None;
                             self.lyrics_error =
@@ -120,6 +138,11 @@ impl RustuneApp {
                         }
                     }
                     Err(err) => {
+                        if !self.cached_lyrics_track_ids.contains(&track_id) {
+                            self.failed_lyrics_track_ids.insert(track_id.clone());
+                        }
+                        self.status_message =
+                            format!("Failed to fetch lyrics for \"{track_title}\": {err}");
                         if self.current_track().is_some_and(|t| t.id == track_id) {
                             self.lyrics_error = Some(err);
                         }

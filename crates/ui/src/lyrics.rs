@@ -1,9 +1,11 @@
 //! Offline-first synced & plain lyrics engine backed by local `.lrc` files,
-//! SQLite caching, and LRCLIB (`https://lrclib.net/api`).
+//! SQLite caching, and multi-provider HTTPS fallback (LRCLIB -> NetEase ->
+//! Karalyr -> Lyrics.ovh).
 //!
 //! - Offline Strict mode (`offline_strict == true`) blocks all network calls.
 //! - Uses `curl` / `curl.exe` via argv with `--proto =https` (never a shell).
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -14,6 +16,10 @@ use serde::Deserialize;
 /// Official LRCLIB endpoints.
 const LRCLIB_GET_ENDPOINT: &str = "https://lrclib.net/api/get";
 const LRCLIB_SEARCH_ENDPOINT: &str = "https://lrclib.net/api/search";
+const KARALYR_SEARCH_ENDPOINT: &str = "https://www.karalyr.com/api/search";
+const NETEASE_SEARCH_ENDPOINT: &str = "https://music.163.com/api/search/get";
+const NETEASE_LYRIC_ENDPOINT: &str = "https://music.163.com/api/song/lyric";
+const LYRICS_OVH_BASE: &str = "https://api.lyrics.ovh/v1";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -53,6 +59,55 @@ struct LrcLibRecord {
     instrumental: bool,
     #[serde(default)]
     duration: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetEaseSearchResponse {
+    #[serde(default)]
+    result: Option<NetEaseSearchResult>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetEaseSearchResult {
+    #[serde(default)]
+    songs: Vec<NetEaseSong>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetEaseSong {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    duration: u64,
+    #[serde(default)]
+    artists: Vec<NetEaseArtist>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetEaseArtist {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetEaseLyricResponse {
+    #[serde(default)]
+    lrc: Option<NetEaseLyricBody>,
+    #[serde(default)]
+    tlyric: Option<NetEaseLyricBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetEaseLyricBody {
+    #[serde(default)]
+    lyric: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LyricsOvhResponse {
+    #[serde(default)]
+    lyrics: Option<String>,
 }
 
 /// Builds a [`LyricsData`] from raw synced/plain text fields.
@@ -197,7 +252,11 @@ fn quiet_command(program: &str) -> Command {
     Command::new(program)
 }
 
-/// Fetches synced/plain lyrics from LRCLIB over HTTPS (`curl` via argv).
+/// Fetches synced/plain lyrics over HTTPS using free keyless providers in order:
+/// 1. LRCLIB (`/api/get` + cleaned `/api/search`)
+/// 2. NetEase Cloud Music (`music.163.com` search + synced LRC)
+/// 3. Karalyr (`karalyr.com` LRCLIB-compatible search)
+/// 4. Lyrics.ovh (`api.lyrics.ovh/v1` plain lyrics)
 ///
 /// Immediately returns an error when `offline_strict` is `true`.
 pub fn fetch_lrclib_lyrics(
@@ -208,56 +267,180 @@ pub fn fetch_lrclib_lyrics(
         return Err("Offline strict mode is enabled; lyrics fetch skipped.".to_string());
     }
 
-    let artist = track.artist.trim();
-    let title = track.title.trim();
-    if title.is_empty() {
+    let queries = build_lyrics_query_candidates(track);
+    if queries.is_empty() {
         return Ok(None);
     }
 
+    let mut last_error: Option<String> = None;
     let duration_secs = (track.duration_ms / 1000).max(1).to_string();
-    let mut get_args = vec![
-        "--fail".to_string(),
-        "--silent".to_string(),
-        "--show-error".to_string(),
-        "--location".to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--max-time".to_string(),
-        "10".to_string(),
-        "--get".to_string(),
-        "-H".to_string(),
-        format!("User-Agent: Rustune/{}", env!("CARGO_PKG_VERSION")),
-        "--data-urlencode".to_string(),
-        format!("track_name={title}"),
-        "--data-urlencode".to_string(),
-        format!("artist_name={artist}"),
-        "--data-urlencode".to_string(),
-        format!("duration={duration_secs}"),
-    ];
-    if let Some(album) = track
+    let album_trimmed = track
         .album
         .as_deref()
         .map(str::trim)
-        .filter(|a| !a.is_empty())
-    {
-        get_args.push("--data-urlencode".to_string());
-        get_args.push(format!("album_name={album}"));
-    }
-    get_args.push("--".to_string());
-    get_args.push(LRCLIB_GET_ENDPOINT.to_string());
+        .filter(|a| !a.is_empty());
 
-    if let Ok(bytes) = run_curl(&get_args) {
-        if let Some(found) = parse_lrclib_get_json(&bytes)? {
-            return Ok(Some(found));
+    // 1. LRCLIB exact + normalized search passes
+    for (idx, (artist, title)) in queries.iter().enumerate() {
+        if !artist.is_empty() && track.duration_ms > 0 && idx < 2 {
+            let mut get_args = base_curl_args();
+            get_args.extend([
+                "--get".to_string(),
+                "-H".to_string(),
+                format!("User-Agent: Rustune/{}", env!("CARGO_PKG_VERSION")),
+                "--data-urlencode".to_string(),
+                format!("track_name={title}"),
+                "--data-urlencode".to_string(),
+                format!("artist_name={artist}"),
+                "--data-urlencode".to_string(),
+                format!("duration={duration_secs}"),
+            ]);
+            if idx == 0 {
+                if let Some(album) = album_trimmed {
+                    get_args.push("--data-urlencode".to_string());
+                    get_args.push(format!("album_name={album}"));
+                }
+            }
+            get_args.push("--".to_string());
+            get_args.push(LRCLIB_GET_ENDPOINT.to_string());
+
+            if let Ok(bytes) = run_curl(&get_args) {
+                if let Ok(Some(found)) = parse_lrclib_get_json(&bytes) {
+                    return Ok(Some(found));
+                }
+            }
+        }
+
+        let query = format_search_query(artist, title);
+        let mut search_args = base_curl_args();
+        search_args.extend([
+            "--get".to_string(),
+            "-H".to_string(),
+            format!("User-Agent: Rustune/{}", env!("CARGO_PKG_VERSION")),
+            "--data-urlencode".to_string(),
+            format!("q={query}"),
+            "--".to_string(),
+            LRCLIB_SEARCH_ENDPOINT.to_string(),
+        ]);
+
+        match run_curl(&search_args) {
+            Ok(bytes) => {
+                if let Ok(Some(found)) = parse_lrclib_search_json(&bytes, track.duration_ms) {
+                    return Ok(Some(found));
+                }
+            }
+            Err(err) => last_error = Some(err),
         }
     }
 
-    let query = if artist.is_empty() || artist.eq_ignore_ascii_case("Unknown Artist") {
-        title.to_string()
+    // 2. NetEase Cloud Music fallback (often provides synced Japanese/indie/pop LRC)
+    for (artist, title) in queries.iter().take(2) {
+        match fetch_netease_lyrics(artist, title, track.duration_ms) {
+            Ok(Some(found)) => return Ok(Some(found)),
+            Ok(None) => {}
+            Err(err) => last_error = Some(err),
+        }
+    }
+
+    // 3. Karalyr fallback (LRCLIB-compatible endpoint)
+    if let Some((artist, title)) = queries.first() {
+        let query = format_search_query(artist, title);
+        let mut karalyr_args = base_curl_args();
+        karalyr_args.extend([
+            "--get".to_string(),
+            "-H".to_string(),
+            format!("User-Agent: Rustune/{}", env!("CARGO_PKG_VERSION")),
+            "--data-urlencode".to_string(),
+            format!("q={query}"),
+            "--".to_string(),
+            KARALYR_SEARCH_ENDPOINT.to_string(),
+        ]);
+        if let Ok(bytes) = run_curl(&karalyr_args) {
+            if let Ok(Some(mut found)) = parse_lrclib_search_json(&bytes, track.duration_ms) {
+                found.source = "karalyr".to_string();
+                return Ok(Some(found));
+            }
+        }
+    }
+
+    // 4. Lyrics.ovh fallback (plain lyrics)
+    for (artist, title) in queries.iter().take(2) {
+        if artist.is_empty() {
+            continue;
+        }
+        let url = format!(
+            "{LYRICS_OVH_BASE}/{}/{}",
+            percent_encode_path_segment(artist),
+            percent_encode_path_segment(title)
+        );
+        let mut ovh_args = base_curl_args();
+        ovh_args.extend(["--".to_string(), url]);
+        if let Ok(bytes) = run_curl(&ovh_args) {
+            if let Some(found) = parse_lyrics_ovh_json(&bytes) {
+                return Ok(Some(found));
+            }
+        }
+    }
+
+    if let Some(err) = last_error {
+        Err(err)
     } else {
-        format!("{artist} {title}")
+        Ok(None)
+    }
+}
+
+fn fetch_netease_lyrics(
+    artist: &str,
+    title: &str,
+    target_duration_ms: u64,
+) -> Result<Option<FetchedLyrics>, String> {
+    let query = format_search_query(artist, title);
+    let mut search_args = base_curl_args();
+    search_args.extend([
+        "--get".to_string(),
+        "-H".to_string(),
+        "Referer: https://music.163.com".to_string(),
+        "-H".to_string(),
+        format!("User-Agent: Rustune/{}", env!("CARGO_PKG_VERSION")),
+        "--data-urlencode".to_string(),
+        format!("s={query}"),
+        "--data-urlencode".to_string(),
+        "type=1".to_string(),
+        "--data-urlencode".to_string(),
+        "limit=5".to_string(),
+        "--".to_string(),
+        NETEASE_SEARCH_ENDPOINT.to_string(),
+    ]);
+
+    let search_bytes = run_curl(&search_args)?;
+    let Some(song_id) = pick_netease_song_id(&search_bytes, artist, title, target_duration_ms)
+    else {
+        return Ok(None);
     };
-    let search_args = vec![
+
+    let mut lyric_args = base_curl_args();
+    lyric_args.extend([
+        "--get".to_string(),
+        "-H".to_string(),
+        "Referer: https://music.163.com".to_string(),
+        "-H".to_string(),
+        format!("User-Agent: Rustune/{}", env!("CARGO_PKG_VERSION")),
+        "--data-urlencode".to_string(),
+        format!("id={song_id}"),
+        "--data-urlencode".to_string(),
+        "lv=-1".to_string(),
+        "--data-urlencode".to_string(),
+        "tv=-1".to_string(),
+        "--".to_string(),
+        NETEASE_LYRIC_ENDPOINT.to_string(),
+    ]);
+
+    let lyric_bytes = run_curl(&lyric_args)?;
+    Ok(parse_netease_lyric_json(&lyric_bytes))
+}
+
+fn base_curl_args() -> Vec<String> {
+    vec![
         "--fail".to_string(),
         "--silent".to_string(),
         "--show-error".to_string(),
@@ -265,18 +448,233 @@ pub fn fetch_lrclib_lyrics(
         "--proto".to_string(),
         "=https".to_string(),
         "--max-time".to_string(),
-        "10".to_string(),
-        "--get".to_string(),
-        "-H".to_string(),
-        format!("User-Agent: Rustune/{}", env!("CARGO_PKG_VERSION")),
-        "--data-urlencode".to_string(),
-        format!("q={query}"),
-        "--".to_string(),
-        LRCLIB_SEARCH_ENDPOINT.to_string(),
-    ];
+        "8".to_string(),
+    ]
+}
 
-    let search_bytes = run_curl(&search_args)?;
-    parse_lrclib_search_json(&search_bytes, track.duration_ms)
+fn format_search_query(artist: &str, title: &str) -> String {
+    if artist.is_empty() || artist.eq_ignore_ascii_case("Unknown Artist") {
+        title.to_string()
+    } else {
+        format!("{artist} {title}")
+    }
+}
+
+/// Builds ordered `(artist, title)` query candidates by cleaning YouTube/yt-dlp
+/// title noise (`Artist - `, `(Lyrics Video)`, `(EP Version)`, `「...」`, etc.).
+pub fn build_lyrics_query_candidates(track: &Track) -> Vec<(String, String)> {
+    let raw_artist = track
+        .artist
+        .trim()
+        .strip_suffix(" - Topic")
+        .map(str::trim)
+        .unwrap_or_else(|| track.artist.trim());
+    let primary_artist = raw_artist
+        .split([',', ';', '&'])
+        .next()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or(raw_artist);
+
+    let clean_title = clean_track_title(&track.title, primary_artist);
+    let mut out = Vec::new();
+    let mut push_unique = |a: &str, t: &str| {
+        let a = if a.eq_ignore_ascii_case("Unknown Artist") {
+            ""
+        } else {
+            a.trim()
+        };
+        let t = t.trim();
+        if t.is_empty() {
+            return;
+        }
+        let pair = (a.to_string(), t.to_string());
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    };
+
+    if !clean_title.is_empty() {
+        push_unique(primary_artist, &clean_title);
+        if primary_artist != raw_artist {
+            push_unique(raw_artist, &clean_title);
+        }
+    }
+    push_unique(raw_artist, track.title.trim());
+    out
+}
+
+fn clean_track_title(raw_title: &str, artist_hint: &str) -> String {
+    let mut title = raw_title.trim().to_string();
+
+    // Extract Japanese/corner-quoted song title when formatted like `Ado 「夜のピエロ」 Teaser`.
+    for (open, close) in [('「', '」'), ('『', '』')] {
+        if let Some(start) = title.find(open) {
+            let after = &title[start + open.len_utf8()..];
+            if let Some(end) = after.find(close) {
+                let inner = after[..end].trim();
+                if !inner.is_empty() {
+                    title = inner.to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    // Strip duplicated `Artist - Title` or `Prefix : Title` segments.
+    if let Some((left, right)) = title.split_once(" - ") {
+        let left_lc = left.trim().to_ascii_lowercase();
+        let artist_lc = artist_hint.trim().to_ascii_lowercase();
+        if !artist_lc.is_empty()
+            && (left_lc == artist_lc
+                || left_lc.contains(&artist_lc)
+                || artist_lc.contains(&left_lc))
+        {
+            title = right.trim().to_string();
+        }
+    }
+
+    // Strip bracketed/parenthesized suffixes such as `(Lyrics Video)` or `[Official MV]`.
+    title = strip_bracketed_segments(&title);
+
+    // Trim common recording/teaser tail markers separated by `-` or spaces.
+    for suffix in [
+        " - LIVE RECORDING",
+        " - Live Recording",
+        " - Official Video",
+        " - Official Audio",
+        " - Lyrics Video",
+        " - Lyric Video",
+        " Teaser",
+        " Official Video",
+        " Official Audio",
+        " Lyrics Video",
+        " Lyric Video",
+    ] {
+        if let Some(stripped) = title.strip_suffix(suffix) {
+            title = stripped.trim().to_string();
+        }
+    }
+
+    for sep in [" feat. ", " ft. ", " Feat. ", " Ft. "] {
+        if let Some((head, _)) = title.split_once(sep) {
+            title = head.trim().to_string();
+        }
+    }
+
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_bracketed_segments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut paren_depth = 0usize;
+    let mut square_depth = 0usize;
+    let mut cjk_depth = 0usize;
+    for ch in input.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => square_depth += 1,
+            ']' => square_depth = square_depth.saturating_sub(1),
+            '【' => cjk_depth += 1,
+            '】' => cjk_depth = cjk_depth.saturating_sub(1),
+            _ if paren_depth == 0 && square_depth == 0 && cjk_depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        input.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.trim().as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Selects the best NetEase track ID matching `artist`, `title`, and `target_duration_ms`.
+pub fn pick_netease_song_id(
+    json_bytes: &[u8],
+    artist: &str,
+    title: &str,
+    target_duration_ms: u64,
+) -> Option<u64> {
+    let parsed: NetEaseSearchResponse = serde_json::from_slice(json_bytes).ok()?;
+    let mut songs = parsed.result?.songs;
+    if songs.is_empty() {
+        return None;
+    }
+
+    let artist_lc = artist.trim().to_ascii_lowercase();
+    let title_lc = title.trim().to_ascii_lowercase();
+
+    songs.sort_by(|a, b| {
+        let score = |s: &NetEaseSong| -> (u8, u64) {
+            let name_match =
+                u8::from(!title_lc.is_empty() && s.name.to_ascii_lowercase().contains(&title_lc));
+            let artist_match = u8::from(
+                !artist_lc.is_empty()
+                    && s.artists
+                        .iter()
+                        .any(|ar| ar.name.to_ascii_lowercase().contains(&artist_lc)),
+            );
+            let dur_diff = if target_duration_ms > 0 && s.duration > 0 {
+                s.duration.abs_diff(target_duration_ms)
+            } else {
+                0
+            };
+            (name_match + artist_match, u64::MAX - dur_diff)
+        };
+        score(b).cmp(&score(a))
+    });
+
+    Some(songs[0].id)
+}
+
+/// Parses a NetEase `/api/song/lyric` JSON response into synced or plain lyrics.
+pub fn parse_netease_lyric_json(json_bytes: &[u8]) -> Option<FetchedLyrics> {
+    let parsed: NetEaseLyricResponse = serde_json::from_slice(json_bytes).ok()?;
+    let raw = parsed
+        .lrc
+        .and_then(|l| l.lyric)
+        .or_else(|| parsed.tlyric.and_then(|l| l.lyric))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_synced = !parse_lrc(trimmed).is_empty();
+    Some(FetchedLyrics {
+        synced_lrc: has_synced.then(|| trimmed.to_string()),
+        plain_lyrics: (!has_synced).then(|| trimmed.to_string()),
+        source: "netease".to_string(),
+    })
+}
+
+/// Parses a `lyrics.ovh` JSON response (`{"lyrics": "..."}`).
+pub fn parse_lyrics_ovh_json(json_bytes: &[u8]) -> Option<FetchedLyrics> {
+    let parsed: LyricsOvhResponse = serde_json::from_slice(json_bytes).ok()?;
+    let text = parsed.lyrics?.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    Some(FetchedLyrics {
+        synced_lrc: None,
+        plain_lyrics: Some(text),
+        source: "lyrics.ovh".to_string(),
+    })
 }
 
 fn run_curl(args: &[String]) -> Result<Vec<u8>, String> {
@@ -457,5 +855,78 @@ mod tests {
         };
         let err = fetch_lrclib_lyrics(&track, true).expect_err("offline strict must block");
         assert!(err.contains("Offline strict"));
+    }
+
+    #[test]
+    fn clean_query_candidates_strip_youtube_and_ep_noise() {
+        let track = Track {
+            id: "t1".to_string(),
+            title: "Crayon Case - Surabaya (Lyrics Video)".to_string(),
+            artist: "Crayon Case, Aiden Hunter".to_string(),
+            artists: vec![],
+            album: None,
+            genre: None,
+            file_path: "song.m4a".to_string(),
+            duration_ms: 238_000,
+            file_size_bytes: 0,
+            modified_at_ms: 0,
+            format: "m4a".to_string(),
+            content_hash: None,
+            added_at_ms: 0,
+        };
+        let candidates = build_lyrics_query_candidates(&track);
+        assert_eq!(
+            candidates[0],
+            ("Crayon Case".to_string(), "Surabaya".to_string())
+        );
+
+        let ado = Track {
+            id: "t2".to_string(),
+            title: "Artist On The Rise : Ado 「夜のピエロ」 Teaser".to_string(),
+            artist: "Ado".to_string(),
+            ..track
+        };
+        let ado_candidates = build_lyrics_query_candidates(&ado);
+        assert_eq!(
+            ado_candidates[0],
+            ("Ado".to_string(), "夜のピエロ".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_netease_and_lyrics_ovh_fallbacks() {
+        let search_json = r#"{
+            "result": {
+                "songs": [
+                    {"id": 111, "name": "Other Song", "duration": 180000, "artists": [{"name": "Other"}]},
+                    {"id": 222, "name": "夜のピエロ", "duration": 201000, "artists": [{"name": "Ado"}]}
+                ]
+            }
+        }"#
+        .as_bytes();
+        assert_eq!(
+            pick_netease_song_id(search_json, "Ado", "夜のピエロ", 201_000),
+            Some(222)
+        );
+
+        let lyric_json = br#"{"lrc": {"lyric": "[00:01.08]Streetlights fade"}}"#;
+        let netease = parse_netease_lyric_json(lyric_json).expect("parsed netease");
+        assert_eq!(netease.source, "netease");
+        assert_eq!(
+            netease.synced_lrc.as_deref(),
+            Some("[00:01.08]Streetlights fade")
+        );
+
+        let ovh_json = br#"{"lyrics": "Look at the stars\nLook how they shine"}"#;
+        let ovh = parse_lyrics_ovh_json(ovh_json).expect("parsed ovh");
+        assert_eq!(ovh.source, "lyrics.ovh");
+        assert_eq!(
+            ovh.plain_lyrics.as_deref(),
+            Some("Look at the stars\nLook how they shine")
+        );
+        assert_eq!(
+            percent_encode_path_segment("Ado / Test"),
+            "Ado%20%2F%20Test"
+        );
     }
 }

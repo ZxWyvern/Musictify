@@ -4,7 +4,7 @@ An **offline-first**, Spotify-style desktop music player with **glassmorphism** 
 
 Play, organize, search, and analyze your local music collection completely offline with zero telemetry and zero audio stutter. When online, optionally import and archive playlists from YouTube Music via a user-consented, SHA-256-verified `yt-dlp` sidecar.
 
-> **Repository:** <https://github.com/ZxWyvern/Rustune> · **Crate Version:** `0.1.7` (preparing [`v0.2.0`](CHANGELOG.md#020---unreleased)) · **Primary Target:** Windows 11 x64 (`rustune-gui` + `rustune` CLI) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
+> **Repository:** <https://github.com/ZxWyvern/Rustune> · **Release:** [`v0.2.0`](CHANGELOG.md#020---2026-12-23) · **Primary Target:** Windows 11 x64 (`rustune-gui` + `rustune` CLI) · **License:** [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu)
 
 ---
 
@@ -20,22 +20,22 @@ Rustune is **Windows-first** for the desktop GUI while keeping the workspace cor
 | **OS Keyring (`SystemKeyringStore`)** | **Implemented (Fail-closed)** | Uses `keyring` v3 (`windows-native`, `linux-native` kernel `keyutils`, `apple-native`). Refuses plaintext file fallback with `CoreError::KeyringUnavailable`. |
 | **YT Music Cookie Auth & Sync (`rustune-sync`)** | **Experimental** | Scoped to `music.youtube.com` / `.youtube.com` cookies in the OS Keyring; uses unofficial YT Music endpoints via `yt-dlp` and may break if upstream changes. |
 | **Audio Telemetry vs 8h Hardware Benchmark** | **Telemetry Implemented / Benchmark Pending** | Real-time lock-free ring buffer underrun counter (`snap.underruns`) is wired in `rustune-audio` and displayed in the *Listening* view. Full 8-hour hardware soak and 15,000-track reference KPI/RAM audits in [`docs/benchmarks.md`](docs/benchmarks.md) are **Pending**. |
-| **Glassmorphism, Blur & Performance Mode** | **Partial (GUI Surfaces)** | Translucent `iced 0.14` surfaces, palette-based ambient sleeve tinting, and a manual Performance Mode toggle are **Implemented**. OS compositor Mica/Acrylic (`window-vibrancy`), `64x64` cover-art color extraction, and automatic `< 45 FPS` fallback are **Future / Deferred**. |
+| **Glassmorphism, Blur & Performance Mode** | **Implemented (Windows Acrylic)** | Translucent `iced 0.14` glass surfaces, Win32 Acrylic composition blur (`SetWindowCompositionAttribute`) + rounded corners, `64x64` cover-art ambient color extraction, and automatic `< 45 FPS` Performance Mode trigger + manual override. |
 | **Media Keys, SMTC/MPRIS & System Tray** | **Partial (Focused Keys)** | Focused-window keyboard media keys (`MediaPlayPause`, `MediaTrackNext`, `MediaTrackPrevious`) work in `rustune-gui`. `rustune-platform` defines `NoopMediaController` + `TrayState`; native OS SMTC/MPRIS and system tray icons are **Future / Deferred**. |
-| **Gapless Playback & ReplayGain** | **Future / Deferred** | `F-02` (Gapless playback) and `F-09` (ReplayGain normalization) are planned for Phase 5 / post-`v0.2.0`. |
+| **Gapless Playback & ReplayGain** | **ReplayGain Implemented / Gapless Deferred** | `F-09` ReplayGain normalization (`lofty` track tags + true-peak headroom + live GUI toggle) is **Implemented**. `F-02` Gapless playback remains **Future / Deferred**. |
 
 ---
 
 ## What Works Right Now
 
-- **Liquid-glass GUI (`iced 0.14`, Windows-first)** — Frameless window with a custom title bar, translucent borderless panels, palette-based ambient sleeve tinting, manual Performance Mode toggle, SVG icons, and a three-region layout: Your Library (with Artist & Genre drill-down), main stage, and a toggleable Queue, plus a floating player bar. Run with `rustune-gui`.
+- **Liquid-glass GUI (`iced 0.14`, Windows-first)** — Frameless window with edge/corner drag-resize down to `420×320`, stationary top search bar, translucent Windows Acrylic blur (`SetWindowCompositionAttribute`), `64×64` cover-art ambient color extraction, automatic (`< 45 FPS`) + manual Performance Mode, responsive Library/Stage/Queue layout, and floating player bar. Run with `rustune-gui`.
 - **Theme hot reload** — Toggle *Hot reload* in the top bar to create `rustune_theme.json`. Colors, glass opacity, and corner radii update live on save. Invalid edits are reported and the last valid theme stays active.
 - **Hi-Fi audio path (`symphonia 0.6` + `cpal 0.18`)** — Lock-free SPSC ring buffer (`ringbuf`), dedicated `PlaybackThread`, 4-point Hermite resampling when the track rate differs from the output device (bit-matched passthrough otherwise), per-sample smoothed perceptual volume, click-free pause, instant flush on seek, and live underrun telemetry on the *Listening* page. `rustune-audio` has zero `tokio` dependency.
 - **Queue and playback** — Live seek bar, auto-advance with Off/All/One repeat, drag-and-drop queue reordering, focused-window keyboard media keys, and Smart Shuffle (artist separation + 24h recency + `< 30s` skip penalty).
 - **Playlists & curation** — Create, rename, delete, open to see tracks, play a whole playlist or single track, remove tracks, browse by **Artist** or **Genre**, and edit tags in bulk (**Bulk Tag Editor**). Deleting a track from Search removes it from the library, playlists, and play history without deleting audio files on disk. Destructive actions require a second confirm click.
 - **Rich local metadata (`lofty 0.26`)** — Parallel folder scanning (`rayon`) with normalized tags including `genre`, tag writing, and fallback to `yt-dlp` `.info.json` sidecar metadata. Supports `mp3`, `flac`, `opus`, `m4a`, `ogg`, and `wav`; legacy `.webm` tracks are ignored.
 - **SQLite WAL + FTS5 library (migrations v1–v4)** — Fast prefix search across tracks, artists, and albums with transactional backup/restore migrations, `track_lyrics` caching (v3), `yt_video_id` deduplication index (v4), and persistent `download_queue` CRUD.
-- **Dynamic synced lyrics (LRCLIB + local `.lrc`)** — Automatically fetches timestamped lyrics when Online and caches them to SQLite for offline playback, with active-line highlighting, auto-scroll, and click-to-seek.
+- **Dynamic synced lyrics (Multi-API + local `.lrc`)** — Automatically cleans noisy YouTube/yt-dlp titles and searches free keyless HTTPS providers in order (**LRCLIB** → **NetEase Cloud Music** → **Karalyr** → **Lyrics.ovh**) plus local `.lrc` sidecars, caches results in SQLite for offline playback, and shows per-track `Lyrics` / `No lyrics` / `Fetching...` / `Failed to fetch` badges with per-row download buttons in Playlists, Search, Artists, and Genres.
 - **Global app update & SHA-256 self-updater** — Checks GitHub Releases when Online, warns on older versions, and downloads + verifies (`SHA256SUMS.txt`) + applies updates in-app with `.bak` rollback.
 - **First-run install wizard & uninstaller (Windows-first)** — Installs to your user directory (`%LOCALAPPDATA%\Programs\Rustune` on Windows) with Start Menu/Desktop shortcuts and Windows Add/Remove Programs (`--uninstall` / `rustune uninstall`), keeping user data in `%APPDATA%\Rustune` safe by default.
 - **Persistent app data & auto-migration** — Library DB, settings, themes, `yt-dlp` binary, and default `downloads/` live in your OS user data directory (`%APPDATA%\Rustune` on Windows, `$XDG_DATA_HOME/rustune` on Linux), with automatic first-run migration from older portable folders.
@@ -152,7 +152,7 @@ gh attestation verify <archive-file> --repo ZxWyvern/Rustune
 
 ## Documentation
 
-- [`CHANGELOG.md`](CHANGELOG.md) — Release history & `v0.2.0` unreleased notes
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history & `v0.2.0` release notes
 - [`CONTEXT.md`](CONTEXT.md) — Concise project context & invariants
 - [`docs/prd/PRD_v2.1.md`](docs/prd/PRD_v2.1.md) — Full Product Requirements Document
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Workspace, threads, SQLite, portability

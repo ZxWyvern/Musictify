@@ -32,7 +32,7 @@ impl RustuneApp {
             .into();
         };
 
-        let is_loading = self.lyrics_loading_track_id.as_deref() == Some(track.id.as_str());
+        let is_loading = self.lyrics_fetching_track_ids.contains(&track.id);
         let source_badge = if let Some(lyrics) = &self.active_lyrics {
             if !lyrics.synced_lines.is_empty() {
                 format!("Synced · {}", lyrics.source)

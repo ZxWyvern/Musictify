@@ -281,4 +281,25 @@ mod tests {
         assert_eq!(found[0].title, "Voyager");
         assert_eq!(found[0].file_path, "Daft Punk - Voyager.flac");
     }
+
+    #[test]
+    fn list_cached_lyrics_track_ids_tracks_populated_lyrics() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.upsert_track(&sample_track("t1", "Song 1", "Artist 1", "s1.mp3"))
+            .unwrap();
+        db.upsert_track(&sample_track("t2", "Song 2", "Artist 2", "s2.mp3"))
+            .unwrap();
+        db.upsert_track(&sample_track("t3", "Song 3", "Artist 3", "s3.mp3"))
+            .unwrap();
+
+        db.upsert_track_lyrics("t1", Some("[00:01.00]Hello"), None, "lrclib", 100)
+            .unwrap();
+        db.upsert_track_lyrics("t2", None, None, "lrclib", 100)
+            .unwrap();
+
+        let ids = db.list_cached_lyrics_track_ids().unwrap();
+        assert!(ids.contains("t1"));
+        assert!(!ids.contains("t2"));
+        assert!(!ids.contains("t3"));
+    }
 }

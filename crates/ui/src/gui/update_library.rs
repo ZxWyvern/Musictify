@@ -41,6 +41,7 @@ impl RustuneApp {
                             self.remember_library_root(&path);
                             self.persist_settings();
                             self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                            self.refresh_cached_lyrics_ids();
                             self.refresh_search();
                             self.status_message = format!(
                                 "Scanned {} files: {} added, {} skipped.",
@@ -307,6 +308,7 @@ impl RustuneApp {
                             self.db = new_db;
                             self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
                             self.playlists = self.db.list_playlists().unwrap_or_default();
+                            self.refresh_cached_lyrics_ids();
                             self.refresh_search();
                         }
                         self.status_message = format!(
@@ -391,6 +393,9 @@ impl RustuneApp {
                             }
                         }
                         self.search_results.retain(|t| t.id != track_id);
+                        self.cached_lyrics_track_ids.remove(&track_id);
+                        self.lyrics_fetching_track_ids.remove(&track_id);
+                        self.failed_lyrics_track_ids.remove(&track_id);
                         self.playlists = self.db.list_playlists().unwrap_or_default();
                         self.status_message =
                             "Deleted track from the library. The audio file stays on disk."

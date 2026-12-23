@@ -19,11 +19,14 @@ fn main() -> iced::Result {
     iced::application(boot_fn, RustuneApp::update, RustuneApp::view)
         .title(RustuneApp::title)
         .theme(RustuneApp::theme)
+        .style(RustuneApp::app_style)
         .subscription(RustuneApp::subscription)
         .window(iced::window::Settings {
             decorations: false,
+            transparent: true,
+            resizable: true,
             size: iced::Size::new(1200.0, 760.0),
-            min_size: Some(iced::Size::new(860.0, 560.0)),
+            min_size: Some(iced::Size::new(420.0, 320.0)),
             icon: window_icon::taskbar_icon(),
             ..Default::default()
         })

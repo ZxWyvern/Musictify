@@ -55,23 +55,25 @@ pub fn ambient_backdrop(
     let background = if performance_mode {
         Background::Color(p.perf_bg)
     } else {
-        let keep = (1.0 - scrim_alpha.clamp(0.35, 0.92)).max(0.08);
-        let pool = Color::from_rgb(
-            (0.045 + ambient.r * keep * 0.65).clamp(0.04, 0.35),
-            (0.048 + ambient.g * keep * 0.65).clamp(0.04, 0.35),
-            (0.056 + ambient.b * keep * 0.65).clamp(0.05, 0.38),
+        let keep = (1.0 - scrim_alpha.clamp(0.35, 0.92)).max(0.12);
+        let pool = Color::from_rgba(
+            (0.05 + ambient.r * keep * 0.72).clamp(0.04, 0.42),
+            (0.05 + ambient.g * keep * 0.72).clamp(0.04, 0.42),
+            (0.065 + ambient.b * keep * 0.75).clamp(0.05, 0.45),
+            0.34,
         );
-        let mist = Color::from_rgb(
-            (0.042 + ambient.r * keep * 0.32).clamp(0.035, 0.24),
-            (0.045 + ambient.g * keep * 0.32).clamp(0.035, 0.24),
-            (0.052 + ambient.b * keep * 0.32).clamp(0.045, 0.26),
+        let mist = Color::from_rgba(
+            (0.045 + ambient.r * keep * 0.36).clamp(0.035, 0.28),
+            (0.048 + ambient.g * keep * 0.36).clamp(0.035, 0.28),
+            (0.060 + ambient.b * keep * 0.38).clamp(0.045, 0.32),
+            0.24,
         );
-        let deep = Color::from_rgb(0.043, 0.045, 0.052); // #0B0B0D
+        let deep = Color::from_rgba(0.043, 0.045, 0.056, 0.20);
         let grad = gradient::Linear::new(Radians(2.55))
             .add_stop(0.0, pool)
             .add_stop(0.45, mist)
             .add_stop(0.82, deep)
-            .add_stop(1.0, Color::from_rgb(0.070, 0.074, 0.084));
+            .add_stop(1.0, Color::from_rgba(0.065, 0.070, 0.088, 0.28));
         Background::Gradient(grad.into())
     };
     container::Style {

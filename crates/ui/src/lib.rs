@@ -23,6 +23,8 @@ pub mod style;
 pub mod theme;
 pub mod updater;
 #[cfg(feature = "gui")]
+pub mod window_blur;
+#[cfg(feature = "gui")]
 pub mod window_icon;
 
 #[cfg(feature = "gui")]

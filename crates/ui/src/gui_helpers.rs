@@ -100,6 +100,109 @@ pub fn shuffle_queue_preserving_current(
     (result, Some(0))
 }
 
+pub const MIN_WINDOW_WIDTH: f32 = 420.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 320.0;
+pub const SEARCH_BAR_FIXED_WIDTH: f32 = 340.0;
+
+/// Pure responsive layout dimensions derived from the current window width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResponsiveLayout {
+    pub show_brand: bool,
+    pub search_bar_width: f32,
+    pub show_secondary_top_actions: bool,
+    pub show_primary_top_nav: bool,
+    pub show_offline_pill: bool,
+    pub show_library_sidebar: bool,
+    pub library_sidebar_width: f32,
+    pub show_queue_sidebar: bool,
+    pub queue_sidebar_fill: bool,
+    pub queue_sidebar_width: f32,
+    pub show_stage: bool,
+    pub player_left_width: f32,
+    pub show_player_track_text: bool,
+    pub show_player_volume_slider: bool,
+    pub player_right_width: f32,
+}
+
+/// Computes responsive panel visibility and fixed widths so the window can
+/// shrink down to `MIN_WINDOW_WIDTH x MIN_WINDOW_HEIGHT` without clipping while
+/// keeping the top search bar stationary at `SEARCH_BAR_FIXED_WIDTH` across
+/// standard desktop widths (`>= 760 px`).
+pub fn compute_responsive_layout(window_width: f32, show_queue: bool) -> ResponsiveLayout {
+    let w = if window_width.is_finite() {
+        window_width.max(MIN_WINDOW_WIDTH)
+    } else {
+        1200.0
+    };
+
+    let show_brand = w >= 540.0;
+    let show_secondary_top_actions = w >= 940.0;
+    let show_primary_top_nav = w >= 760.0;
+    let show_offline_pill = w >= 620.0;
+
+    let search_bar_width = if w >= 760.0 {
+        SEARCH_BAR_FIXED_WIDTH
+    } else if show_offline_pill {
+        (w - 410.0).clamp(160.0, SEARCH_BAR_FIXED_WIDTH)
+    } else if show_brand {
+        (w - 310.0).clamp(150.0, SEARCH_BAR_FIXED_WIDTH)
+    } else {
+        (w - 230.0).clamp(140.0, SEARCH_BAR_FIXED_WIDTH)
+    };
+
+    let (show_library_sidebar, library_sidebar_width) = if w >= 1060.0 {
+        (true, 262.0)
+    } else if w >= 820.0 {
+        (true, 210.0)
+    } else {
+        (false, 0.0)
+    };
+
+    let (show_queue_sidebar, queue_sidebar_fill, queue_sidebar_width, show_stage) = if !show_queue {
+        (false, false, 0.0, true)
+    } else if w >= 1060.0 {
+        (true, false, 272.0, true)
+    } else if w >= 660.0 {
+        (true, false, 224.0, true)
+    } else {
+        // Below 660px, swap Stage cleanly for Queue when opened so neither panel
+        // is crushed below usable reading width.
+        (true, true, 0.0, false)
+    };
+
+    let (player_left_width, show_player_track_text) = if w >= 860.0 {
+        (260.0, true)
+    } else if w >= 600.0 {
+        (164.0, true)
+    } else {
+        (48.0, false)
+    };
+
+    let (show_player_volume_slider, player_right_width) = if w >= 600.0 {
+        (true, 200.0)
+    } else {
+        (false, 100.0)
+    };
+
+    ResponsiveLayout {
+        show_brand,
+        search_bar_width,
+        show_secondary_top_actions,
+        show_primary_top_nav,
+        show_offline_pill,
+        show_library_sidebar,
+        library_sidebar_width,
+        show_queue_sidebar,
+        queue_sidebar_fill,
+        queue_sidebar_width,
+        show_stage,
+        player_left_width,
+        show_player_track_text,
+        show_player_volume_slider,
+        player_right_width,
+    }
+}
+
 /// Records an active frame interval into [`PerformanceMonitor`], ignoring idle
 /// redraw gaps (`> 500ms`) and sub-millisecond bursts so idle windows never
 /// trigger false-positive Performance Mode switches.
@@ -193,5 +296,29 @@ mod tests {
         monitor.set_manual_override(false);
         assert!(record_frame_interval(&mut monitor, Duration::from_millis(40), 6_000).is_some());
         assert!(!monitor.is_performance_mode_enabled());
+    }
+
+    #[test]
+    fn responsive_layout_keeps_search_bar_fixed_width_and_adapts_small_windows() {
+        let desktop = compute_responsive_layout(1200.0, true);
+        let unmax = compute_responsive_layout(900.0, true);
+        let tablet = compute_responsive_layout(780.0, false);
+
+        assert_eq!(desktop.search_bar_width, SEARCH_BAR_FIXED_WIDTH);
+        assert_eq!(unmax.search_bar_width, SEARCH_BAR_FIXED_WIDTH);
+        assert_eq!(tablet.search_bar_width, SEARCH_BAR_FIXED_WIDTH);
+        assert!(desktop.show_brand && unmax.show_brand && tablet.show_brand);
+
+        assert!(desktop.show_library_sidebar);
+        assert!(unmax.show_library_sidebar);
+        assert!(!tablet.show_library_sidebar);
+
+        let compact = compute_responsive_layout(MIN_WINDOW_WIDTH, true);
+        assert!(!compact.show_library_sidebar);
+        assert!(compact.show_queue_sidebar);
+        assert!(compact.queue_sidebar_fill);
+        assert!(!compact.show_stage);
+        assert!(!compact.show_player_volume_slider);
+        assert!(compact.search_bar_width >= 140.0);
     }
 }

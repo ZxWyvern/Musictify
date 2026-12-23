@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{button, column, container, mouse_area, row, scrollable, text, Column, Space};
-use iced::{mouse, Alignment, Color, Element, Length};
+use iced::{mouse, Alignment, Color, Element, Length, Padding};
 use rustune_core::Track;
 
 use crate::gui_helpers::{monogram, track_artists_list};
@@ -12,10 +12,10 @@ use crate::hot_reload::Palette;
 use crate::icons;
 use crate::style;
 
-use super::{LibraryFilter, Message, RustuneApp, View};
+use super::{LibraryFilter, Message, RustuneApp, TrackLyricsStatus, View};
 
 impl RustuneApp {
-    pub(super) fn view_library_sidebar(&self, alpha: f32) -> Element<'_, Message> {
+    pub(super) fn view_library_sidebar(&self, alpha: f32, width: f32) -> Element<'_, Message> {
         let p = &self.palette;
 
         let header = row![
@@ -167,20 +167,23 @@ impl RustuneApp {
             column![
                 header,
                 chips,
-                scrollable(list)
-                    .height(Length::Fill)
-                    .style(move |_, status| style::quiet_scrollable(p, status)),
+                scrollable(container(list).padding(Padding {
+                    right: 12.0,
+                    ..Default::default()
+                }),)
+                .height(Length::Fill)
+                .style(move |_, status| style::quiet_scrollable(p, status)),
             ]
             .spacing(12)
             .padding([14, 12]),
         )
-        .width(Length::Fixed(262.0))
+        .width(Length::Fixed(width))
         .height(Length::Fill)
         .style(move |_| style::side_panel(p, alpha))
         .into()
     }
 
-    pub(super) fn view_queue(&self, alpha: f32) -> Element<'_, Message> {
+    pub(super) fn view_queue(&self, alpha: f32, width: Length) -> Element<'_, Message> {
         let p = &self.palette;
         let header = row![
             text("Queue").size(15).color(p.text_primary),
@@ -241,14 +244,17 @@ impl RustuneApp {
                     is_drop_target,
                 ));
             }
-            scrollable(list)
-                .height(Length::Fill)
-                .style(move |_, status| style::quiet_scrollable(p, status))
-                .into()
+            scrollable(container(list).padding(Padding {
+                right: 12.0,
+                ..Default::default()
+            }))
+            .height(Length::Fill)
+            .style(move |_, status| style::quiet_scrollable(p, status))
+            .into()
         };
 
         container(column![header, body].spacing(12).padding([14, 12]))
-            .width(Length::Fixed(272.0))
+            .width(width)
             .height(Length::Fill)
             .style(move |_| style::side_panel(p, alpha))
             .into()
@@ -347,6 +353,85 @@ pub(super) fn delete_control<'a>(
         .on_press(Message::RequestDelete(key))
         .into()
     }
+}
+
+pub(super) fn lyrics_status_badge<'a>(
+    p: &'a Palette,
+    status: TrackLyricsStatus,
+) -> Element<'a, Message> {
+    let (label, fg, bg) = match status {
+        TrackLyricsStatus::Cached => (
+            "Lyrics",
+            style::STATUS_OK,
+            Color::from_rgba(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0, 0.14),
+        ),
+        TrackLyricsStatus::Missing => (
+            "No lyrics",
+            p.text_tertiary,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.07),
+        ),
+        TrackLyricsStatus::Fetching => (
+            "Fetching...",
+            p.accent,
+            Color::from_rgba(30.0 / 255.0, 215.0 / 255.0, 96.0 / 255.0, 0.16),
+        ),
+        TrackLyricsStatus::Failed => (
+            "Failed to fetch",
+            style::STATUS_ERR,
+            Color::from_rgba(1.0, 105.0 / 255.0, 97.0 / 255.0, 0.16),
+        ),
+    };
+
+    container(text(label).size(10).color(fg))
+        .padding([2, 7])
+        .style(move |_| iced::widget::container::Style {
+            background: Some(iced::Background::Color(bg)),
+            border: iced::Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: p.radius_tag.into(),
+            },
+            text_color: Some(fg),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub(super) fn lyrics_download_button<'a>(
+    p: &'a Palette,
+    track_id: &str,
+    status: TrackLyricsStatus,
+) -> Element<'a, Message> {
+    let icon_color = match status {
+        TrackLyricsStatus::Cached => style::STATUS_OK,
+        TrackLyricsStatus::Missing => p.text_secondary,
+        TrackLyricsStatus::Fetching => p.accent,
+        TrackLyricsStatus::Failed => style::STATUS_ERR,
+    };
+    let icon: Element<'a, Message> = match status {
+        TrackLyricsStatus::Fetching => icons::refresh(14.0, icon_color).into(),
+        TrackLyricsStatus::Cached | TrackLyricsStatus::Missing | TrackLyricsStatus::Failed => {
+            icons::download(14.0, icon_color).into()
+        }
+    };
+    let mut btn = button(
+        container(icon)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .width(Length::Fixed(30.0))
+    .height(Length::Fixed(30.0))
+    .padding(0)
+    .style(move |_, btn_status| {
+        style::icon_button(p, status == TrackLyricsStatus::Fetching, btn_status)
+    });
+
+    if status != TrackLyricsStatus::Fetching {
+        btn = btn.on_press(Message::FetchTrackLyrics(track_id.to_string()));
+    }
+    btn.into()
 }
 
 fn queue_row<'a>(

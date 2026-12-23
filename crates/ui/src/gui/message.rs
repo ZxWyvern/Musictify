@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use iced::{window, Size};
+
 use crate::importer::{ImportReport, SidecarReport};
 use crate::lyrics::FetchedLyrics;
 use crate::updater::AppUpdateInfo;
@@ -37,6 +39,10 @@ pub enum Message {
     Navigate(View),
     SetFilter(LibraryFilter),
     DragWindow,
+    ResizeWindow(window::Direction),
+    WindowResized(Size),
+    WindowOpened(window::Id),
+    NoOp,
     MinimizeWindow,
     ToggleMaximizeWindow,
     CloseWindow,
@@ -67,6 +73,7 @@ pub enum Message {
     ToggleQueue,
     ToggleLyricsView,
     RefreshLyrics,
+    FetchTrackLyrics(String),
     LyricsFetched(String, Result<Option<FetchedLyrics>, String>),
     AmbientColorExtracted(String, Option<String>),
     QueueDragStart(usize),

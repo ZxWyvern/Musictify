@@ -27,6 +27,20 @@ impl RustuneApp {
             Message::DragWindow => {
                 return window::oldest().and_then(window::drag);
             }
+            Message::ResizeWindow(direction) => {
+                return window::oldest().and_then(move |id| window::drag_resize(id, direction));
+            }
+            Message::WindowResized(size) => {
+                self.window_size = size;
+            }
+            Message::WindowOpened(id) => {
+                let enabled = !self.performance_mode;
+                return window::run(id, move |win| {
+                    crate::window_blur::set_window_glass_blur(win, enabled);
+                })
+                .map(|()| Message::NoOp);
+            }
+            Message::NoOp => {}
             Message::MinimizeWindow => {
                 return window::oldest().and_then(|id| window::minimize(id, true));
             }
@@ -221,14 +235,16 @@ impl RustuneApp {
                 self.status_message = if self.performance_mode {
                     "Performance Mode enabled manually (reduced blur).".to_string()
                 } else {
-                    "Ambient gradients enabled (manual override).".to_string()
+                    "Frosted Acrylic glass enabled (manual override).".to_string()
                 };
+                return self.sync_window_glass_blur();
             }
             Message::ResetPerformanceAuto => {
                 self.perf_monitor.reset();
                 self.performance_mode = false;
                 self.status_message =
                     "Performance Mode set to Auto (switches on below 45 FPS for 5s).".to_string();
+                return self.sync_window_glass_blur();
             }
             Message::FrameTick(now) => {
                 if let Some(prev) = self.last_frame_at.replace(now) {
@@ -244,6 +260,7 @@ impl RustuneApp {
                             self.status_message =
                                 "Performance Mode auto-enabled (FPS stayed below 45 for 5s)."
                                     .to_string();
+                            return self.sync_window_glass_blur();
                         }
                     }
                 }

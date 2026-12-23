@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use iced::Color;
+use iced::{Color, Size};
 use rustune_audio::{PlaybackCommand, PlaybackThread};
 use rustune_core::{DownloadItem, Playlist, RepeatMode, Track};
 use rustune_library::LibraryDb;
@@ -22,6 +22,15 @@ use crate::theme::{parse_hex_rgb, AmbientBackground, PerformanceMonitor};
 use crate::updater::AppUpdateInfo;
 
 use super::{LibraryFilter, View};
+
+/// Cached/fetch status of lyrics for a track row badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrackLyricsStatus {
+    Cached,
+    Missing,
+    Fetching,
+    Failed,
+}
 
 /// Root Iced application state.
 pub struct RustuneApp {
@@ -97,7 +106,9 @@ pub struct RustuneApp {
     pub(super) uninstall_remove_data: bool,
     pub(super) uninstall_status: Option<String>,
     pub(super) active_lyrics: Option<LyricsData>,
-    pub(super) lyrics_loading_track_id: Option<String>,
+    pub(super) cached_lyrics_track_ids: HashSet<String>,
+    pub(super) lyrics_fetching_track_ids: HashSet<String>,
+    pub(super) failed_lyrics_track_ids: HashSet<String>,
     pub(super) lyrics_error: Option<String>,
     pub(super) last_lyrics_line_idx: Option<usize>,
     pub(super) lyrics_scroll_id: iced::widget::Id,
@@ -113,6 +124,7 @@ pub struct RustuneApp {
     pub(super) yt_music_session_active: bool,
     pub(super) yt_music_sync_status: Option<String>,
     pub(super) last_recap_export_path: Option<PathBuf>,
+    pub(super) window_size: Size,
 }
 
 impl RustuneApp {
@@ -250,6 +262,7 @@ impl RustuneApp {
             .has_session()
             .unwrap_or(false);
 
+        let cached_lyrics_track_ids = db.list_cached_lyrics_track_ids().unwrap_or_default();
         let initial_hex = palette
             .sleeve_palette
             .first()
@@ -336,7 +349,9 @@ impl RustuneApp {
             uninstall_remove_data: false,
             uninstall_status: None,
             active_lyrics: None,
-            lyrics_loading_track_id: None,
+            cached_lyrics_track_ids,
+            lyrics_fetching_track_ids: HashSet::new(),
+            failed_lyrics_track_ids: HashSet::new(),
             lyrics_error: None,
             last_lyrics_line_idx: None,
             lyrics_scroll_id: iced::widget::Id::new("lyrics_scroll"),
@@ -352,6 +367,7 @@ impl RustuneApp {
             yt_music_session_active,
             yt_music_sync_status: None,
             last_recap_export_path: None,
+            window_size: Size::new(1200.0, 760.0),
         }
     }
 
@@ -448,6 +464,22 @@ impl RustuneApp {
             .collect()
     }
 
+    pub(super) fn track_lyrics_status(&self, track_id: &str) -> TrackLyricsStatus {
+        resolve_track_lyrics_status(
+            track_id,
+            &self.cached_lyrics_track_ids,
+            &self.lyrics_fetching_track_ids,
+            &self.failed_lyrics_track_ids,
+        )
+    }
+
+    pub(super) fn refresh_cached_lyrics_ids(&mut self) {
+        self.cached_lyrics_track_ids = self.db.list_cached_lyrics_track_ids().unwrap_or_default();
+        for cached_id in &self.cached_lyrics_track_ids {
+            self.failed_lyrics_track_ids.remove(cached_id);
+        }
+    }
+
     pub(super) fn remap_index_after_move(&self, from: usize, to: usize) -> Option<usize> {
         self.current_index.map(|cur| {
             if cur == from {
@@ -460,5 +492,57 @@ impl RustuneApp {
                 cur
             }
         })
+    }
+}
+
+pub(super) fn resolve_track_lyrics_status(
+    track_id: &str,
+    cached_ids: &HashSet<String>,
+    fetching_ids: &HashSet<String>,
+    failed_ids: &HashSet<String>,
+) -> TrackLyricsStatus {
+    if fetching_ids.contains(track_id) {
+        TrackLyricsStatus::Fetching
+    } else if cached_ids.contains(track_id) {
+        TrackLyricsStatus::Cached
+    } else if failed_ids.contains(track_id) {
+        TrackLyricsStatus::Failed
+    } else {
+        TrackLyricsStatus::Missing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_lyrics_status_resolves_missing_fetching_cached_and_failed_precedence() {
+        let mut cached = HashSet::new();
+        let mut fetching = HashSet::new();
+        let mut failed = HashSet::new();
+
+        assert_eq!(
+            resolve_track_lyrics_status("t1", &cached, &fetching, &failed),
+            TrackLyricsStatus::Missing
+        );
+
+        failed.insert("t1".to_string());
+        assert_eq!(
+            resolve_track_lyrics_status("t1", &cached, &fetching, &failed),
+            TrackLyricsStatus::Failed
+        );
+
+        cached.insert("t1".to_string());
+        assert_eq!(
+            resolve_track_lyrics_status("t1", &cached, &fetching, &failed),
+            TrackLyricsStatus::Cached
+        );
+
+        fetching.insert("t1".to_string());
+        assert_eq!(
+            resolve_track_lyrics_status("t1", &cached, &fetching, &failed),
+            TrackLyricsStatus::Fetching
+        );
     }
 }

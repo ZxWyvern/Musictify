@@ -14,7 +14,7 @@ use crate::gui_helpers::{format_duration_ms, monogram, track_artists_list, trunc
 use crate::icons;
 use crate::style;
 
-use super::sidebars::delete_control;
+use super::sidebars::{delete_control, lyrics_download_button, lyrics_status_badge};
 use super::{LibraryFilter, Message, RustuneApp, View};
 
 impl RustuneApp {
@@ -269,10 +269,13 @@ impl RustuneApp {
 
         let content = column![filter_row, body].spacing(16);
 
-        scrollable(content)
-            .height(Length::Fill)
-            .style(move |_, status| style::quiet_scrollable(p, status))
-            .into()
+        scrollable(container(content).padding(Padding {
+            right: 16.0,
+            ..Default::default()
+        }))
+        .height(Length::Fill)
+        .style(move |_, status| style::quiet_scrollable(p, status))
+        .into()
     }
 
     pub(super) fn view_search(&self) -> Element<'_, Message> {
@@ -304,6 +307,8 @@ impl RustuneApp {
                         .unwrap_or(display_idx);
                     let active = self.current_index == Some(target_idx);
                     let tint = self.sleeve_color(target_idx);
+                    let lyrics_status = self.track_lyrics_status(&track.id);
+                    let dl_lyrics_btn = lyrics_download_button(p, &track.id, lyrics_status);
                     let fmt = if track.format.is_empty() {
                         "FILE".to_string()
                     } else {
@@ -330,6 +335,7 @@ impl RustuneApp {
                             .size(12)
                             .color(p.text_secondary)
                             .width(Length::FillPortion(3)),
+                        lyrics_status_badge(p, lyrics_status),
                         container(text(fmt).size(10).color(p.text_secondary))
                             .padding([2, 6])
                             .style(move |_| style::format_tag(p)),
@@ -349,6 +355,7 @@ impl RustuneApp {
                                 .padding([6, 10])
                                 .style(move |_, status| style::row_button(p, active, status))
                                 .on_press(Message::PlayTrack(target_idx)),
+                            dl_lyrics_btn,
                             delete_control(
                                 p,
                                 format!("tr:{}", track.id),
@@ -362,10 +369,13 @@ impl RustuneApp {
                     )
                 },
             );
-            scrollable(list)
-                .height(Length::Fill)
-                .style(move |_, status| style::quiet_scrollable(p, status))
-                .into()
+            scrollable(container(list).padding(Padding {
+                right: 16.0,
+                ..Default::default()
+            }))
+            .height(Length::Fill)
+            .style(move |_, status| style::quiet_scrollable(p, status))
+            .into()
         };
 
         column![text("Search").size(24).color(p.text_primary), body]
@@ -415,35 +425,46 @@ impl RustuneApp {
                 let mut list = Column::new().spacing(4);
                 for (idx, t) in matching {
                     let active = self.current_index == Some(idx);
-                    let row_ui = button(
-                        row![
-                            text(&t.title)
-                                .size(13)
-                                .color(if active { p.accent } else { p.text_primary })
-                                .width(Length::FillPortion(2)),
-                            text(&t.artist)
-                                .size(12)
-                                .color(p.text_secondary)
-                                .width(Length::FillPortion(2)),
-                            text(format_duration_ms(t.duration_ms))
-                                .size(11)
-                                .color(p.text_tertiary),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([8, 12])
-                    .width(Length::Fill)
-                    .style(move |_, status| style::row_button(p, active, status))
-                    .on_press(Message::PlayTrack(idx));
+                    let lyrics_status = self.track_lyrics_status(&t.id);
+                    let dl_lyrics_btn = lyrics_download_button(p, &t.id, lyrics_status);
+                    let row_ui = row![
+                        button(
+                            row![
+                                text(&t.title)
+                                    .size(13)
+                                    .color(if active { p.accent } else { p.text_primary })
+                                    .width(Length::FillPortion(2)),
+                                text(&t.artist)
+                                    .size(12)
+                                    .color(p.text_secondary)
+                                    .width(Length::FillPortion(2)),
+                                lyrics_status_badge(p, lyrics_status),
+                                text(format_duration_ms(t.duration_ms))
+                                    .size(11)
+                                    .color(p.text_tertiary),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(move |_, status| style::row_button(p, active, status))
+                        .on_press(Message::PlayTrack(idx)),
+                        dl_lyrics_btn,
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
                     list = list.push(row_ui);
                 }
 
                 return column![
                     header,
-                    scrollable(list)
-                        .height(Length::Fill)
-                        .style(move |_, status| style::quiet_scrollable(p, status)),
+                    scrollable(container(list).padding(Padding {
+                        right: 16.0,
+                        ..Default::default()
+                    }),)
+                    .height(Length::Fill)
+                    .style(move |_, status| style::quiet_scrollable(p, status)),
                 ]
                 .spacing(14)
                 .into();

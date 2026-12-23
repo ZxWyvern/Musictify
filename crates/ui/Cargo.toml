@@ -1,6 +1,6 @@
 [package]
 name = "rustune-ui"
-version = "0.1.7"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Rustune glassmorphism theme engine, WCAG AA contrast helpers, and MVP CLI binary."
