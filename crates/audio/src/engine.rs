@@ -10,6 +10,7 @@ use rustune_core::error::{CoreError, CoreResult};
 use rustune_core::traits::AudioPlayer;
 use serde::{Deserialize, Serialize};
 
+use crate::dsp::replay_gain_linear;
 use crate::queue::QueueManager;
 
 /// Control commands sent from UI/controller threads to the audio engine.
@@ -19,6 +20,7 @@ pub enum AudioCommand {
     Pause,
     SeekMs(u64),
     SetVolume(f32),
+    SetReplayGainDb(Option<f32>),
     Stop,
 }
 
@@ -85,6 +87,7 @@ pub struct AudioEngine {
     current_format: Option<AudioFormat>,
     position_ms: u64,
     volume: f32,
+    replay_gain_db: Option<f32>,
     pub queue: QueueManager,
 }
 
@@ -103,6 +106,7 @@ impl AudioEngine {
             current_format: None,
             position_ms: 0,
             volume: 1.0,
+            replay_gain_db: None,
             queue: QueueManager::new(),
         }
     }
@@ -127,6 +131,32 @@ impl AudioEngine {
         self.volume
     }
 
+    /// Returns the configured ReplayGain adjustment in dB, if enabled.
+    pub fn replay_gain_db(&self) -> Option<f32> {
+        self.replay_gain_db
+    }
+
+    /// Returns the active linear ReplayGain scalar (`1.0` when disabled).
+    pub fn replay_gain_linear(&self) -> f32 {
+        match self.replay_gain_db {
+            Some(db) => replay_gain_linear(db, None, true),
+            None => 1.0,
+        }
+    }
+
+    /// Sets or clears the ReplayGain adjustment in dB.
+    pub fn set_replay_gain_db(&mut self, gain_db: Option<f32>) -> CoreResult<()> {
+        if let Some(db) = gain_db {
+            if !db.is_finite() {
+                return Err(CoreError::InvalidInput(
+                    "replay gain dB must be finite".to_string(),
+                ));
+            }
+        }
+        self.replay_gain_db = gain_db;
+        Ok(())
+    }
+
     /// Applies an [`AudioCommand`] to the engine state machine.
     pub fn apply(&mut self, command: AudioCommand) -> CoreResult<()> {
         match command {
@@ -134,6 +164,7 @@ impl AudioEngine {
             AudioCommand::Pause => self.pause(),
             AudioCommand::SeekMs(pos) => self.seek_ms(pos),
             AudioCommand::SetVolume(vol) => self.set_volume(vol),
+            AudioCommand::SetReplayGainDb(gain_db) => self.set_replay_gain_db(gain_db),
             AudioCommand::Stop => self.stop(),
         }
     }
@@ -274,5 +305,26 @@ mod tests {
         let mut engine = AudioEngine::new();
         assert!(engine.play("   ").is_err());
         assert!(engine.play("video.mp4").is_err());
+    }
+
+    #[test]
+    fn replay_gain_commands_update_linear_gain_and_validate() {
+        let mut engine = AudioEngine::new();
+        assert_eq!(engine.replay_gain_db(), None);
+        assert_eq!(engine.replay_gain_linear(), 1.0);
+
+        engine
+            .apply(AudioCommand::SetReplayGainDb(Some(-6.0)))
+            .unwrap();
+        assert_eq!(engine.replay_gain_db(), Some(-6.0));
+        assert!((engine.replay_gain_linear() - 0.501_187_2).abs() < 1.0e-4);
+
+        engine.apply(AudioCommand::SetReplayGainDb(None)).unwrap();
+        assert_eq!(engine.replay_gain_db(), None);
+        assert_eq!(engine.replay_gain_linear(), 1.0);
+
+        assert!(engine
+            .apply(AudioCommand::SetReplayGainDb(Some(f32::NAN)))
+            .is_err());
     }
 }

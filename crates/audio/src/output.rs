@@ -36,6 +36,7 @@ pub struct CpalAudioOutput {
     _stream: Stream,
     paused: Arc<AtomicBool>,
     volume_bits: Arc<AtomicU32>,
+    replay_gain_bits: Arc<AtomicU32>,
     flush_epoch: Arc<AtomicU64>,
     flush_ack: Arc<AtomicU64>,
     stream_error: Arc<Mutex<Option<String>>>,
@@ -73,11 +74,13 @@ impl CpalAudioOutput {
             1.0
         };
         let volume_bits = Arc::new(AtomicU32::new(initial_vol.to_bits()));
+        let replay_gain_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let stream_error = Arc::new(Mutex::new(None));
 
         let shared = StreamShared {
             paused: &paused,
             volume_bits: &volume_bits,
+            replay_gain_bits: &replay_gain_bits,
             flush_epoch: &flush_epoch,
             flush_ack: &flush_ack,
             stream_error: &stream_error,
@@ -112,6 +115,7 @@ impl CpalAudioOutput {
             _stream: stream,
             paused,
             volume_bits,
+            replay_gain_bits,
             flush_epoch,
             flush_ack,
             stream_error,
@@ -161,6 +165,18 @@ impl CpalAudioOutput {
         self.volume_bits.store(clamped.to_bits(), Ordering::Relaxed);
     }
 
+    /// Updates the target linear ReplayGain scalar applied lock-free and
+    /// smoothed inside the real-time audio callback.
+    pub fn set_replay_gain(&self, linear_gain: f32) {
+        let sanitized = if linear_gain.is_finite() && linear_gain >= 0.0 {
+            linear_gain.min(16.0)
+        } else {
+            1.0
+        };
+        self.replay_gain_bits
+            .store(sanitized.to_bits(), Ordering::Relaxed);
+    }
+
     /// Takes the most recent runtime stream error reported by `cpal`, if any.
     pub fn take_stream_error(&self) -> Option<String> {
         let mut slot = self
@@ -198,10 +214,36 @@ fn select_output_config(device: &Device) -> CoreResult<SupportedStreamConfig> {
 struct StreamShared<'a> {
     paused: &'a Arc<AtomicBool>,
     volume_bits: &'a Arc<AtomicU32>,
+    replay_gain_bits: &'a Arc<AtomicU32>,
     flush_epoch: &'a Arc<AtomicU64>,
     flush_ack: &'a Arc<AtomicU64>,
     stream_error: &'a Arc<Mutex<Option<String>>>,
     initial_volume: f32,
+}
+
+/// Processes a single frame-aligned audio callback chunk without allocating.
+#[inline]
+fn process_callback_chunk<T: SizedSample + FromSample<f32>>(
+    consumer: &mut PcmRingConsumer,
+    gain_smoother: &mut GainSmoother,
+    target_gain: f32,
+    channels: usize,
+    scratch: &mut [f32; SCRATCH_SAMPLES],
+    chunk: &mut [T],
+) {
+    let pcm = &mut scratch[..chunk.len()];
+    consumer.pop_slice(pcm);
+
+    for frame in pcm.chunks_mut(channels.max(1)) {
+        let g = gain_smoother.next(target_gain);
+        for sample in frame.iter_mut() {
+            *sample = flush_denormal((*sample * g).clamp(-1.0, 1.0));
+        }
+    }
+
+    for (dst, src) in chunk.iter_mut().zip(pcm.iter()) {
+        *dst = T::from_sample(*src);
+    }
 }
 
 fn build_typed_stream<T>(
@@ -220,6 +262,7 @@ where
 
     let paused_cb = Arc::clone(shared.paused);
     let volume_cb = Arc::clone(shared.volume_bits);
+    let replay_gain_cb = Arc::clone(shared.replay_gain_bits);
     let flush_cb = Arc::clone(shared.flush_epoch);
     let flush_ack_cb = Arc::clone(shared.flush_ack);
     let stream_error_cb = Arc::clone(shared.stream_error);
@@ -247,10 +290,11 @@ where
 
                 let is_paused = paused_cb.load(Ordering::Relaxed);
                 let target_vol = f32::from_bits(volume_cb.load(Ordering::Relaxed));
+                let target_rg = f32::from_bits(replay_gain_cb.load(Ordering::Relaxed));
                 let target_gain = if is_paused {
                     0.0
                 } else {
-                    perceptual_gain(target_vol)
+                    perceptual_gain(target_vol) * target_rg
                 };
 
                 if is_paused && gain_smoother.current() < 1.0e-5 {
@@ -263,19 +307,14 @@ where
                 // Process in frame-aligned chunks so channel mapping and ramp
                 // advancement stay phase-locked without heap allocation.
                 for chunk in data.chunks_mut(chunk_samples) {
-                    let pcm = &mut scratch[..chunk.len()];
-                    consumer.pop_slice(pcm);
-
-                    for frame in pcm.chunks_mut(channels) {
-                        let g = gain_smoother.next(target_gain);
-                        for sample in frame.iter_mut() {
-                            *sample = flush_denormal(*sample * g);
-                        }
-                    }
-
-                    for (dst, src) in chunk.iter_mut().zip(pcm.iter()) {
-                        *dst = T::from_sample(*src);
-                    }
+                    process_callback_chunk(
+                        &mut consumer,
+                        &mut gain_smoother,
+                        target_gain,
+                        channels,
+                        &mut scratch,
+                        chunk,
+                    );
                 }
             },
             move |err| {
@@ -288,4 +327,40 @@ where
             None,
         )
         .map_err(|e| CoreError::AudioError(format!("failed to build output stream: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::replay_gain_linear;
+    use crate::ring::split_pcm_ring;
+
+    #[test]
+    fn callback_chunk_applies_smoothed_replay_gain_and_clamps_overflow() {
+        let (mut prod, mut cons, _metrics) = split_pcm_ring(64);
+        let input = [0.8_f32, -0.8, 0.9, -0.9, 1.0, -1.0, 0.5, -0.5];
+        assert_eq!(prod.push_slice(&input), input.len());
+
+        let mut smoother = GainSmoother::new(1.0, 48_000, SMOOTH_RAMP_MS);
+        let target_gain = perceptual_gain(1.0) * replay_gain_linear(6.0, None, true);
+        let mut scratch = [0.0_f32; SCRATCH_SAMPLES];
+        let mut out = [0.0_f32; 8];
+
+        process_callback_chunk(
+            &mut cons,
+            &mut smoother,
+            target_gain,
+            2,
+            &mut scratch,
+            &mut out,
+        );
+
+        // Gain ramps upward smoothly without exceeding [-1.0, 1.0].
+        assert!(out[0] > 0.8);
+        assert!(out
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert_eq!(out[4], 1.0);
+        assert_eq!(out[5], -1.0);
+    }
 }

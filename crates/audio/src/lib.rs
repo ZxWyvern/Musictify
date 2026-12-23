@@ -13,7 +13,10 @@ pub mod queue;
 pub mod ring;
 
 pub use decoder::{DecodedTrackInfo, SymphoniaDecoder};
-pub use dsp::{flush_denormal, perceptual_gain, GainSmoother, HermiteResampler};
+pub use dsp::{
+    flush_denormal, perceptual_gain, replay_gain_linear, GainSmoother, HermiteResampler,
+    REPLAY_GAIN_MAX_DB, REPLAY_GAIN_MIN_DB,
+};
 pub use engine::{AudioCommand, AudioEngine, AudioFormat, PlaybackState};
 #[cfg(feature = "hardware-audio")]
 pub use output::CpalAudioOutput;
