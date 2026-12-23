@@ -34,6 +34,7 @@ use crate::hot_reload::{Palette, ReloadOutcome, ThemeWatcher, DEFAULT_THEME_FILE
 use crate::icons;
 use crate::import_progress::{ImportItemProgress, ImportItemState, ImportProgressHandle};
 use crate::importer::{self, ImportReport, SidecarReport, DEFAULT_DOWNLOAD_DIR};
+use crate::installer::{self, InstallOptions, UninstallOptions};
 use crate::lyrics::{self, FetchedLyrics, LyricsData};
 use crate::paths::AppPaths;
 use crate::settings::{self, AppSettings};
@@ -75,8 +76,19 @@ pub enum Message {
     ToggleOfflineStrict,
     CheckForAppUpdate,
     AppUpdateChecked(Result<Option<AppUpdateInfo>, String>),
+    StartSelfUpdate,
+    SelfUpdateFinished(Result<PathBuf, String>),
     OpenUpdateReleaseUrl(String),
     DismissUpdateBanner,
+    InstallDirChanged(String),
+    ToggleDesktopShortcut,
+    ToggleStartMenuShortcut,
+    RunUserInstall,
+    SkipInstallWizard,
+    OpenUninstallView,
+    CancelUninstall,
+    ToggleUninstallRemoveData,
+    RunUninstall,
     TogglePerformanceMode,
     ToggleHotReload,
     HotReloadTick,
@@ -179,6 +191,17 @@ pub struct RustuneApp {
     update_banner_dismissed: bool,
     update_check_in_flight: bool,
     has_checked_update_this_session: bool,
+    is_updating_app: bool,
+    app_update_error: Option<String>,
+    setup_completed: bool,
+    show_install_wizard: bool,
+    install_dir_input: String,
+    create_desktop_shortcut: bool,
+    create_start_menu_shortcut: bool,
+    install_error: Option<String>,
+    show_uninstall_view: bool,
+    uninstall_remove_data: bool,
+    uninstall_status: Option<String>,
     active_lyrics: Option<LyricsData>,
     lyrics_loading_track_id: Option<String>,
     lyrics_error: Option<String>,
@@ -274,6 +297,15 @@ impl RustuneApp {
             .as_deref()
             .and_then(importer::get_yt_dlp_version);
 
+        let default_install = installer::default_user_install_dir();
+        let effective_install_dir = if app_settings.install_dir.trim().is_empty() {
+            default_install
+        } else {
+            PathBuf::from(app_settings.install_dir.trim())
+        };
+        let show_install_wizard = !app_settings.setup_completed
+            && !installer::is_running_from_install_dir(&effective_install_dir);
+
         Self {
             paths,
             db,
@@ -330,6 +362,17 @@ impl RustuneApp {
             update_banner_dismissed: false,
             update_check_in_flight: false,
             has_checked_update_this_session: false,
+            is_updating_app: false,
+            app_update_error: None,
+            setup_completed: app_settings.setup_completed,
+            show_install_wizard,
+            install_dir_input: effective_install_dir.to_string_lossy().into_owned(),
+            create_desktop_shortcut: true,
+            create_start_menu_shortcut: true,
+            install_error: None,
+            show_uninstall_view: false,
+            uninstall_remove_data: false,
+            uninstall_status: None,
             active_lyrics: None,
             lyrics_loading_track_id: None,
             lyrics_error: None,
@@ -346,6 +389,14 @@ impl RustuneApp {
             let task = app.spawn_update_check_task();
             return (app, task);
         }
+        (app, Task::none())
+    }
+
+    /// Boots directly into the Uninstaller view (used by `--uninstall`).
+    pub fn boot_uninstall() -> (Self, Task<Message>) {
+        let mut app = Self::new();
+        app.show_install_wizard = false;
+        app.show_uninstall_view = true;
         (app, Task::none())
     }
 
@@ -470,6 +521,8 @@ impl RustuneApp {
             },
             offline_strict: self.offline_strict,
             consent_accepted: self.consent_accepted,
+            setup_completed: self.setup_completed,
+            install_dir: self.install_dir_input.trim().to_string(),
         }
     }
 
@@ -630,6 +683,49 @@ impl RustuneApp {
                     }
                 }
             }
+            Message::StartSelfUpdate => {
+                if self.is_updating_app || self.offline_strict {
+                    return Task::none();
+                }
+                let Some(info) = self.available_update.clone() else {
+                    return Task::none();
+                };
+                self.is_updating_app = true;
+                self.app_update_error = None;
+                self.status_message = format!(
+                    "Downloading & verifying Rustune v{} (SHA-256)...",
+                    info.latest_version
+                );
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            updater::download_and_apply_update(&info, false)
+                        })
+                        .await
+                        .unwrap_or_else(|err| Err(format!("Update task failed: {err}")))
+                    },
+                    Message::SelfUpdateFinished,
+                );
+            }
+            Message::SelfUpdateFinished(result) => {
+                self.is_updating_app = false;
+                match result {
+                    Ok(updated_exe) => {
+                        if let Err(err) = std::process::Command::new(&updated_exe).spawn() {
+                            self.app_update_error = Some(format!(
+                                "Updated binary installed at {}, but could not relaunch: {err}",
+                                updated_exe.display()
+                            ));
+                        } else {
+                            return window::oldest().and_then(window::close);
+                        }
+                    }
+                    Err(err) => {
+                        self.app_update_error = Some(err.clone());
+                        self.status_message = err;
+                    }
+                }
+            }
             Message::OpenUpdateReleaseUrl(url) => {
                 if let Err(err) = updater::open_release_page(&url) {
                     self.status_message = err;
@@ -637,6 +733,88 @@ impl RustuneApp {
             }
             Message::DismissUpdateBanner => {
                 self.update_banner_dismissed = true;
+            }
+            Message::InstallDirChanged(val) => {
+                self.install_dir_input = val;
+            }
+            Message::ToggleDesktopShortcut => {
+                self.create_desktop_shortcut = !self.create_desktop_shortcut;
+            }
+            Message::ToggleStartMenuShortcut => {
+                self.create_start_menu_shortcut = !self.create_start_menu_shortcut;
+            }
+            Message::RunUserInstall => {
+                let target_dir = if self.install_dir_input.trim().is_empty() {
+                    installer::default_user_install_dir()
+                } else {
+                    PathBuf::from(self.install_dir_input.trim())
+                };
+                self.install_dir_input = target_dir.to_string_lossy().into_owned();
+                let opts = InstallOptions {
+                    install_dir: target_dir.clone(),
+                    create_desktop_shortcut: self.create_desktop_shortcut,
+                    create_start_menu_shortcut: self.create_start_menu_shortcut,
+                };
+                match installer::install_to_user_dir(&opts) {
+                    Ok(report) => {
+                        self.setup_completed = true;
+                        self.show_install_wizard = false;
+                        self.install_error = None;
+                        self.persist_settings();
+                        if !installer::is_running_from_install_dir(&report.install_dir)
+                            && report.gui_exe.is_file()
+                            && std::process::Command::new(&report.gui_exe).spawn().is_ok()
+                        {
+                            return window::oldest().and_then(window::close);
+                        }
+                        self.status_message = format!(
+                            "Installed to {} ({} shortcut(s) created).",
+                            report.install_dir.display(),
+                            report.shortcuts_created
+                        );
+                    }
+                    Err(err) => {
+                        self.install_error = Some(err.clone());
+                        self.status_message = err;
+                    }
+                }
+            }
+            Message::SkipInstallWizard => {
+                self.setup_completed = true;
+                self.show_install_wizard = false;
+                self.persist_settings();
+                self.status_message = "Running in portable mode.".to_string();
+            }
+            Message::OpenUninstallView => {
+                self.show_uninstall_view = true;
+                self.uninstall_status = None;
+            }
+            Message::CancelUninstall => {
+                self.show_uninstall_view = false;
+                self.uninstall_status = None;
+            }
+            Message::ToggleUninstallRemoveData => {
+                self.uninstall_remove_data = !self.uninstall_remove_data;
+            }
+            Message::RunUninstall => {
+                let install_dir = if self.install_dir_input.trim().is_empty() {
+                    installer::default_user_install_dir()
+                } else {
+                    PathBuf::from(self.install_dir_input.trim())
+                };
+                let opts = UninstallOptions {
+                    install_dir,
+                    data_dir: self.paths.data_dir.clone(),
+                    remove_user_data: self.uninstall_remove_data,
+                };
+                match installer::uninstall_rustune(&opts) {
+                    Ok(_) => {
+                        return window::oldest().and_then(window::close);
+                    }
+                    Err(err) => {
+                        self.uninstall_status = Some(err);
+                    }
+                }
             }
             Message::TogglePerformanceMode => {
                 self.performance_mode = !self.performance_mode;
@@ -1618,24 +1796,31 @@ impl RustuneApp {
         let ambient = self.ambient_color();
 
         let top_bar = self.view_top_bar();
-        let mut middle = Row::new().spacing(8).height(Length::Fill);
-        middle = middle
-            .push(self.view_library_sidebar(alpha))
-            .push(self.view_stage(ambient));
-        if self.show_queue {
-            middle = middle.push(self.view_queue(alpha));
-        }
-        let player_bar = self.view_player_bar(alpha);
-
         let mut root_col = column![top_bar];
-        if let Some(update) = &self.available_update {
-            if !self.update_banner_dismissed {
-                root_col = root_col.push(self.view_update_banner(update));
+
+        if self.show_uninstall_view {
+            root_col = root_col.push(self.view_uninstall(alpha));
+        } else if self.show_install_wizard {
+            root_col = root_col.push(self.view_install_wizard(alpha));
+        } else {
+            let mut middle = Row::new().spacing(8).height(Length::Fill);
+            middle = middle
+                .push(self.view_library_sidebar(alpha))
+                .push(self.view_stage(ambient));
+            if self.show_queue {
+                middle = middle.push(self.view_queue(alpha));
             }
+            let player_bar = self.view_player_bar(alpha);
+
+            if let Some(update) = &self.available_update {
+                if !self.update_banner_dismissed {
+                    root_col = root_col.push(self.view_update_banner(update));
+                }
+            }
+            root_col = root_col.push(middle).push(player_bar);
         }
+
         let root = root_col
-            .push(middle)
-            .push(player_bar)
             .spacing(12)
             .padding(Padding {
                 top: 10.0,
@@ -1653,21 +1838,182 @@ impl RustuneApp {
             .into()
     }
 
+    fn view_install_wizard(&self, alpha: f32) -> Element<'_, Message> {
+        let p = &self.palette;
+        let desktop_label = if self.create_desktop_shortcut {
+            "[x] Create Desktop shortcut"
+        } else {
+            "[ ] Create Desktop shortcut"
+        };
+        let start_menu_label = if self.create_start_menu_shortcut {
+            "[x] Create Start Menu shortcut"
+        } else {
+            "[ ] Create Start Menu shortcut"
+        };
+
+        let mut card = column![
+            text("Welcome to Rustune").size(26).color(p.text_primary),
+            text("Install Rustune into your user folder so future in-app updates, shortcuts, and uninstallation work seamlessly without admin rights.")
+                .size(13)
+                .color(p.text_secondary),
+            Space::new().height(6),
+            text("User Install Location").size(12).color(p.text_secondary),
+            text_input("Install directory", &self.install_dir_input)
+                .on_input(Message::InstallDirChanged)
+                .padding([10, 12])
+                .style(move |_, status| style::text_field(p, status)),
+            text(format!(
+                "Library, downloads & stats are stored safely in: {}",
+                self.paths.data_dir.display()
+            ))
+            .size(11)
+            .color(p.text_tertiary),
+            Space::new().height(4),
+            row![
+                button(text(start_menu_label).size(12))
+                    .padding([8, 12])
+                    .style(move |_, status| style::chip_button(p, self.create_start_menu_shortcut, status))
+                    .on_press(Message::ToggleStartMenuShortcut),
+                button(text(desktop_label).size(12))
+                    .padding([8, 12])
+                    .style(move |_, status| style::chip_button(p, self.create_desktop_shortcut, status))
+                    .on_press(Message::ToggleDesktopShortcut),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10)
+        .max_width(560.0);
+
+        if let Some(err) = &self.install_error {
+            card = card.push(text(err).size(12).color(style::STATUS_ERR));
+        }
+
+        card = card.push(Space::new().height(6)).push(
+            row![
+                button(text("Install & Launch").size(13))
+                    .padding([10, 20])
+                    .style(|_, status| style::white_pill_button(status))
+                    .on_press(Message::RunUserInstall),
+                button(text("Use Portable (Skip)").size(13).color(p.text_secondary))
+                    .padding([10, 16])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::SkipInstallWizard),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+
+        container(
+            container(card)
+                .padding(28)
+                .style(move |_| style::side_panel(p, alpha)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .into()
+    }
+
+    fn view_uninstall(&self, alpha: f32) -> Element<'_, Message> {
+        let p = &self.palette;
+        let remove_data_label = if self.uninstall_remove_data {
+            "[x] Also remove library database, downloaded music & stats"
+        } else {
+            "[ ] Keep my music downloads, playlists & listening stats"
+        };
+
+        let mut card = column![
+            text("Uninstall Rustune").size(24).color(p.text_primary),
+            text(format!(
+                "This will remove Rustune shortcuts, the Windows Uninstall entry, and binaries in {}.",
+                self.install_dir_input
+            ))
+            .size(13)
+            .color(p.text_secondary),
+            button(text(remove_data_label).size(12))
+                .padding([8, 12])
+                .style(move |_, status| style::chip_button(p, self.uninstall_remove_data, status))
+                .on_press(Message::ToggleUninstallRemoveData),
+        ]
+        .spacing(12)
+        .max_width(540.0);
+
+        if let Some(err) = &self.uninstall_status {
+            card = card.push(text(err).size(12).color(style::STATUS_ERR));
+        }
+
+        card = card.push(
+            row![
+                button(text("Confirm Uninstall").size(13))
+                    .padding([10, 20])
+                    .style(|_, status| style::white_pill_button(status))
+                    .on_press(Message::RunUninstall),
+                button(text("Cancel").size(13).color(p.text_secondary))
+                    .padding([10, 16])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::CancelUninstall),
+            ]
+            .spacing(10),
+        );
+
+        container(
+            container(card)
+                .padding(28)
+                .style(move |_| style::side_panel(p, alpha)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .into()
+    }
+
     fn view_update_banner<'a>(&'a self, update: &'a AppUpdateInfo) -> Element<'a, Message> {
         let p = &self.palette;
-        let warning_text = format!(
-            "Update required: Rustune v{} is out (you are on v{}). Please update immediately.",
-            update.latest_version, update.current_version
-        );
-        let update_btn = button(text("Update Now").size(12))
-            .padding([5, 14])
-            .style(move |_, status| style::white_pill_button(status))
-            .on_press(Message::OpenUpdateReleaseUrl(update.release_url.clone()));
+        let warning_text = if self.is_updating_app {
+            format!(
+                "Downloading & verifying Rustune v{} (SHA-256)...",
+                update.latest_version
+            )
+        } else if let Some(err) = &self.app_update_error {
+            format!("Auto-update failed: {err}")
+        } else {
+            format!(
+                "Update required: Rustune v{} is out (you are on v{}). Please update immediately.",
+                update.latest_version, update.current_version
+            )
+        };
+
+        let mut update_btn = button(
+            text(if self.is_updating_app {
+                "Updating..."
+            } else {
+                "Update Now"
+            })
+            .size(12),
+        )
+        .padding([5, 14])
+        .style(move |_, status| style::white_pill_button(status));
+        if !self.is_updating_app {
+            update_btn = update_btn.on_press(Message::StartSelfUpdate);
+        }
+
+        let mut actions = row![update_btn].spacing(8).align_y(Alignment::Center);
+        if self.app_update_error.is_some() {
+            actions = actions.push(
+                button(text("Open GitHub").size(12).color(p.text_primary))
+                    .padding([5, 12])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::OpenUpdateReleaseUrl(update.release_url.clone())),
+            );
+        }
 
         let dismiss_btn = button(text("Dismiss").size(12).color(p.text_secondary))
             .padding([5, 10])
             .style(move |_, status| style::icon_button(p, false, status))
             .on_press(Message::DismissUpdateBanner);
+        actions = actions.push(dismiss_btn);
 
         container(
             row![
@@ -1676,8 +2022,7 @@ impl RustuneApp {
                     .color(Color::from_rgb(1.0, 0.78, 0.28)),
                 text(warning_text).size(13).color(p.text_primary),
                 Space::new().width(Length::Fill),
-                update_btn,
-                dismiss_btn,
+                actions,
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -1826,6 +2171,18 @@ impl RustuneApp {
         .style(move |_, status| style::icon_button(p, self.hot_reload_enabled, status))
         .on_press(Message::ToggleHotReload);
 
+        let uninstall_btn = button(icons::trash(
+            16.0,
+            if self.show_uninstall_view {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, self.show_uninstall_view, status))
+        .on_press(Message::OpenUninstallView);
+
         let win_controls = row![
             button(
                 container(icons::minimize(18.0, p.text_secondary))
@@ -1872,6 +2229,7 @@ impl RustuneApp {
             stats_btn,
             blur_btn,
             hot_btn,
+            uninstall_btn,
             Space::new().width(6),
             win_controls,
         ]
