@@ -1,7 +1,5 @@
 //! Main stage router and Home, Search, Artist, and Genre library views.
 
-use std::collections::BTreeMap;
-
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     button, column, container, row, rule, scrollable, text, text_input, Column, Row, Space,
@@ -297,7 +295,8 @@ impl RustuneApp {
             .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.04)))
             .into()
         } else {
-            let list = self.search_results.iter().enumerate().fold(
+            let total_matches = self.search_results.len();
+            let mut list = self.search_results.iter().take(150).enumerate().fold(
                 Column::new().spacing(2),
                 |col, (display_idx, track)| {
                     let target_idx = self
@@ -369,6 +368,15 @@ impl RustuneApp {
                     )
                 },
             );
+            if total_matches > 150 {
+                list = list.push(
+                    text(format!(
+                        "Showing first 150 of {total_matches} tracks — type a query to narrow results."
+                    ))
+                    .size(11)
+                    .color(p.text_tertiary),
+                );
+            }
             scrollable(container(list).padding(Padding {
                 right: 16.0,
                 ..Default::default()
@@ -471,22 +479,15 @@ impl RustuneApp {
             }
         }
 
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for t in &self.tracks {
-            if by_artist {
-                for artist in track_artists_list(t) {
-                    *counts.entry(artist).or_insert(0) += 1;
-                }
-            } else {
-                let key = t.genre.clone().unwrap_or_else(|| "Untagged".to_string());
-                *counts.entry(key).or_insert(0) += 1;
-            }
-        }
         let heading = if by_artist { "Artists" } else { "Genres" };
         let radius = if by_artist { style::RADIUS_PILL } else { 8.0 };
 
         let mut grid = Column::new().spacing(12);
-        let items: Vec<(String, usize)> = counts.into_iter().collect();
+        let items: &[(String, usize)] = if by_artist {
+            &self.cached_artist_counts
+        } else {
+            &self.cached_genre_counts
+        };
         for chunk in items.chunks(4) {
             let mut r = Row::new().spacing(12);
             for (offset, (name, count)) in chunk.iter().enumerate() {

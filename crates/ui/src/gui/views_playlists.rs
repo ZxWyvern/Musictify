@@ -251,7 +251,7 @@ impl RustuneApp {
                         let pid_play = pl.id.clone();
                         let pid_add = pl.id.clone();
                         let tint = self.sleeve_color(i + 1);
-                        let real_count = self.tracks_for_playlist(&pl.id).len();
+                        let real_count = self.playlist_track_count(&pl.id);
                         let count = if real_count == 1 {
                             "1 track".to_string()
                         } else {

@@ -3,26 +3,36 @@
 //! Always available regardless of GUI feature flags so CLI, tests, and desktop
 //! UI share the same deterministic, XML-escaped card renderer.
 
-use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rustune_core::{PlayEvent, Track};
-use rustune_stats::{compute_patterns, compute_summary, is_valid_scrobble, top_tracks};
+use rustune_stats::{
+    compute_listening_analytics, compute_patterns, compute_summary, top_tracks, DailyActivityBucket,
+};
 
+use crate::charts::{render_daily_trend_svg, render_hourly_clock_svg};
 use crate::theme::parse_hex_rgb;
 
 /// Aggregated summary metrics rendered onto an exportable Recap Card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecapCardData {
     pub period_label: String,
+    pub persona_title: String,
+    pub persona_subtitle: String,
     pub total_hours: f64,
     pub total_plays: u64,
+    pub completion_rate_pct: f32,
+    pub library_explored_pct: f32,
+    pub unique_artists_played: usize,
+    pub week_over_week_pct: Option<f32>,
     pub current_streak_days: u32,
     pub longest_streak_days: u32,
     pub peak_hour_utc: Option<usize>,
+    pub hourly_plays: [u64; 24],
+    pub daily_14d: Vec<DailyActivityBucket>,
     pub top_artists: Vec<(String, u64)>,
     pub top_tracks: Vec<(String, String, u64)>,
     pub accent_hex: String,
@@ -56,31 +66,14 @@ pub fn build_recap_data(
 ) -> RecapCardData {
     let summary = compute_summary(events, now_ms);
     let patterns = compute_patterns(events, now_ms);
+    let analytics = compute_listening_analytics(events, tracks, now_ms);
     let ranked_tracks = top_tracks(events, 5);
 
-    let mut artist_totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    for ev in events {
-        if is_valid_scrobble(ev.listened_ms, ev.duration_ms) {
-            let entry = artist_totals.entry(ev.artist.clone()).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(1);
-            entry.1 = entry.1.saturating_add(ev.listened_ms);
-        }
-    }
-
-    let mut ranked_artists: Vec<(String, u64, u64)> = artist_totals
+    let top_artists = analytics
+        .top_artists
         .into_iter()
-        .map(|(name, (plays, ms))| (name, plays, ms))
-        .collect();
-    ranked_artists.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    ranked_artists.truncate(5);
-
-    let top_artists = ranked_artists
-        .into_iter()
-        .map(|(name, plays, _)| (name, plays))
+        .take(5)
+        .map(|a| (a.artist, a.play_count))
         .collect();
 
     let top_tracks = ranked_tracks
@@ -102,11 +95,19 @@ pub fn build_recap_data(
 
     RecapCardData {
         period_label: "All-Time Listening Recap".to_string(),
+        persona_title: analytics.persona_title,
+        persona_subtitle: analytics.persona_subtitle,
         total_hours: summary.all_time.listened_ms as f64 / 3_600_000.0,
         total_plays: summary.all_time.play_count,
+        completion_rate_pct: analytics.completion_rate_pct,
+        library_explored_pct: analytics.library_explored_pct,
+        unique_artists_played: analytics.unique_artists_played,
+        week_over_week_pct: analytics.week_over_week_pct,
         current_streak_days: patterns.current_streak_days,
         longest_streak_days: patterns.longest_streak_days,
         peak_hour_utc: patterns.peak_hour_utc,
+        hourly_plays: patterns.hourly_plays,
+        daily_14d: analytics.daily_14d,
         top_artists,
         top_tracks,
         accent_hex: valid_accent,
@@ -120,29 +121,51 @@ pub fn render_recap_svg(data: &RecapCardData) -> String {
         None => "#1ED760".to_string(),
     };
     let period = escape_xml(&data.period_label);
+    let persona_title = escape_xml(&data.persona_title);
+    let persona_subtitle = escape_xml(&data.persona_subtitle);
     let hours_label = format!("{:.1} hrs", data.total_hours.max(0.0));
     let peak_label = data
         .peak_hour_utc
         .map(|h| format!("{h:02}:00 UTC"))
         .unwrap_or_else(|| "--".to_string());
+    let completion_label = format!("{:.0}%", data.completion_rate_pct.clamp(0.0, 100.0));
+    let explored_label = format!("{:.0}%", data.library_explored_pct.clamp(0.0, 100.0));
+    let wow_label = match data.week_over_week_pct {
+        Some(pct) if pct >= 0.0 => format!("+{pct:.0}% vs prev 7d"),
+        Some(pct) => format!("{pct:.0}% vs prev 7d"),
+        None => format!("{} artists spun", data.unique_artists_played),
+    };
 
     let mut artists_svg = String::new();
     if data.top_artists.is_empty() {
         artists_svg.push_str(
-            r##"<text x="56" y="328" fill="#8A8A94" font-size="15" font-family="Segoe UI, Inter, Arial, sans-serif">No scrobbles recorded yet.</text>"##,
+            r##"<text x="56" y="556" fill="#8A8A94" font-size="14" font-family="Segoe UI, Inter, Arial, sans-serif">No scrobbles recorded yet.</text>"##,
         );
     } else {
+        let max_plays = data
+            .top_artists
+            .iter()
+            .map(|(_, p)| *p)
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
         for (idx, (artist, plays)) in data.top_artists.iter().take(5).enumerate() {
-            let y = 328 + idx * 34;
+            let y = 548 + idx * 34;
+            let bar_y = y + 7;
+            let bar_w = ((*plays as f64 / max_plays) * 356.0).max(12.0);
+            let bar_color = if idx == 0 {
+                accent.as_str()
+            } else {
+                "rgba(255,255,255,0.28)"
+            };
             let safe_name = escape_xml(artist);
             let _ = writeln!(
                 artists_svg,
-                r##"<text x="56" y="{y}" fill="#F5F5F7" font-size="15" font-weight="600" font-family="Segoe UI, Inter, Arial, sans-serif">{}. {safe_name}</text>"##,
+                r##"<text x="56" y="{y}" fill="#F5F5F7" font-size="14" font-weight="600" font-family="Segoe UI, Inter, Arial, sans-serif">{}. {safe_name}</text>
+  <text x="412" y="{y}" text-anchor="end" fill="#A19FA8" font-size="12" font-family="Segoe UI, Inter, sans-serif">{plays} plays</text>
+  <rect x="56" y="{bar_y}" width="356" height="5" rx="2.5" fill="rgba(255,255,255,0.06)"/>
+  <rect x="56" y="{bar_y}" width="{bar_w:.1}" height="5" rx="2.5" fill="{bar_color}"/>"##,
                 idx + 1,
-            );
-            let _ = writeln!(
-                artists_svg,
-                r##"<text x="412" y="{y}" text-anchor="end" fill="#A19FA8" font-size="13" font-family="Segoe UI, Inter, Arial, sans-serif">{plays} plays</text>"##,
             );
         }
     }
@@ -150,64 +173,113 @@ pub fn render_recap_svg(data: &RecapCardData) -> String {
     let mut tracks_svg = String::new();
     if data.top_tracks.is_empty() {
         tracks_svg.push_str(
-            r##"<text x="476" y="328" fill="#8A8A94" font-size="15" font-family="Segoe UI, Inter, Arial, sans-serif">No top tracks yet.</text>"##,
+            r##"<text x="488" y="556" fill="#8A8A94" font-size="14" font-family="Segoe UI, Inter, Arial, sans-serif">No top tracks yet.</text>"##,
         );
     } else {
+        let max_plays = data
+            .top_tracks
+            .iter()
+            .map(|(_, _, p)| *p)
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
         for (idx, (title, artist, plays)) in data.top_tracks.iter().take(5).enumerate() {
-            let y = 328 + idx * 34;
+            let y = 548 + idx * 34;
+            let bar_y = y + 7;
+            let bar_w = ((*plays as f64 / max_plays) * 416.0).max(12.0);
+            let bar_color = if idx == 0 {
+                accent.as_str()
+            } else {
+                "rgba(255,255,255,0.28)"
+            };
             let safe_entry = escape_xml(&format!("{title} — {artist}"));
             let _ = writeln!(
                 tracks_svg,
-                r##"<text x="476" y="{y}" fill="#F5F5F7" font-size="15" font-weight="600" font-family="Segoe UI, Inter, Arial, sans-serif">{}. {safe_entry}</text>"##,
+                r##"<text x="488" y="{y}" fill="#F5F5F7" font-size="14" font-weight="600" font-family="Segoe UI, Inter, Arial, sans-serif">{}. {safe_entry}</text>
+  <text x="904" y="{y}" text-anchor="end" fill="#A19FA8" font-size="12" font-family="Segoe UI, Inter, sans-serif">{plays} plays</text>
+  <rect x="488" y="{bar_y}" width="416" height="5" rx="2.5" fill="rgba(255,255,255,0.06)"/>
+  <rect x="488" y="{bar_y}" width="{bar_w:.1}" height="5" rx="2.5" fill="{bar_color}"/>"##,
                 idx + 1,
-            );
-            let _ = writeln!(
-                tracks_svg,
-                r##"<text x="844" y="{y}" text-anchor="end" fill="#A19FA8" font-size="13" font-family="Segoe UI, Inter, Arial, sans-serif">{plays} plays</text>"##,
             );
         }
     }
 
+    let trend_svg = render_daily_trend_svg(&data.daily_14d, &accent);
+    let trend_inner = strip_outer_svg_tag(&trend_svg);
+    let clock_svg = render_hourly_clock_svg(&data.hourly_plays, data.peak_hour_utc, &accent);
+    let clock_inner = strip_outer_svg_tag(&clock_svg);
+
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="540" viewBox="0 0 900 540" role="img" aria-label="Rustune Listening Recap Card">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="960" height="780" viewBox="0 0 960 780" role="img" aria-label="Rustune Listening Recap Card">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#161820"/>
-      <stop offset="55%" stop-color="#101218"/>
-      <stop offset="100%" stop-color="#0B0C10"/>
+    <linearGradient id="recapBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#171B24"/>
+      <stop offset="52%" stop-color="#10131A"/>
+      <stop offset="100%" stop-color="#0A0C10"/>
     </linearGradient>
-    <radialGradient id="glow" cx="15%" cy="15%" r="65%">
-      <stop offset="0%" stop-color="{accent}" stop-opacity="0.24"/>
+    <radialGradient id="recapGlow" cx="14%" cy="10%" r="65%">
+      <stop offset="0%" stop-color="{accent}" stop-opacity="0.28"/>
       <stop offset="100%" stop-color="{accent}" stop-opacity="0"/>
     </radialGradient>
   </defs>
-  <rect width="900" height="540" rx="24" fill="url(#bg)"/>
-  <rect width="900" height="540" rx="24" fill="url(#glow)"/>
-  <rect x="1" y="1" width="898" height="538" rx="23" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
-  <text x="56" y="64" fill="{accent}" font-size="13" font-weight="700" letter-spacing="2" font-family="Segoe UI, Inter, Arial, sans-serif">RUSTUNE // {period}</text>
-  <text x="56" y="122" fill="#FFFFFF" font-size="48" font-weight="700" font-family="Segoe UI, Inter, Arial, sans-serif">{hours_label}</text>
-  <text x="56" y="152" fill="#B3B3BC" font-size="16" font-family="Segoe UI, Inter, Arial, sans-serif">{plays} valid plays recorded locally</text>
-  <rect x="56" y="182" width="246" height="68" rx="14" fill="rgba(255,255,255,0.06)"/>
-  <text x="74" y="208" fill="#9A9AA4" font-size="12" font-family="Segoe UI, Inter, Arial, sans-serif">CURRENT STREAK</text>
-  <text x="74" y="236" fill="{accent}" font-size="22" font-weight="700" font-family="Segoe UI, Inter, Arial, sans-serif">{cur_streak} day(s)</text>
-  <rect x="322" y="182" width="246" height="68" rx="14" fill="rgba(255,255,255,0.06)"/>
-  <text x="340" y="208" fill="#9A9AA4" font-size="12" font-family="Segoe UI, Inter, Arial, sans-serif">LONGEST STREAK</text>
-  <text x="340" y="236" fill="#FFFFFF" font-size="22" font-weight="700" font-family="Segoe UI, Inter, Arial, sans-serif">{long_streak} day(s)</text>
-  <rect x="588" y="182" width="256" height="68" rx="14" fill="rgba(255,255,255,0.06)"/>
-  <text x="606" y="208" fill="#9A9AA4" font-size="12" font-family="Segoe UI, Inter, Arial, sans-serif">PEAK LISTENING HOUR</text>
-  <text x="606" y="236" fill="#FFFFFF" font-size="22" font-weight="700" font-family="Segoe UI, Inter, Arial, sans-serif">{peak_label}</text>
-  <text x="56" y="294" fill="#9A9AA4" font-size="13" font-weight="700" letter-spacing="1.2" font-family="Segoe UI, Inter, Arial, sans-serif">TOP ARTISTS</text>
+  <rect width="960" height="780" rx="26" fill="url(#recapBg)"/>
+  <rect width="960" height="780" rx="26" fill="url(#recapGlow)"/>
+  <rect x="1" y="1" width="958" height="778" rx="25" fill="none" stroke="rgba(255,255,255,0.13)" stroke-width="1"/>
+  <text x="56" y="54" fill="{accent}" font-size="12" font-weight="700" letter-spacing="2" font-family="Segoe UI, Inter, Arial, sans-serif">RUSTUNE // {period}</text>
+  <text x="904" y="54" text-anchor="end" fill="#B3B3BC" font-size="12" font-weight="600" font-family="Segoe UI, Inter, Arial, sans-serif">{persona_title}</text>
+  <text x="56" y="108" fill="#FFFFFF" font-size="48" font-weight="800" font-family="Segoe UI, Inter, Arial, sans-serif">{hours_label}</text>
+  <text x="56" y="134" fill="#B3B3BC" font-size="15" font-family="Segoe UI, Inter, Arial, sans-serif">{plays} valid plays recorded · {wow_label}</text>
+  <text x="56" y="156" fill="#8A8A94" font-size="12" font-family="Segoe UI, Inter, Arial, sans-serif">{persona_subtitle}</text>
+
+  <rect x="56" y="176" width="160" height="68" rx="14" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+  <text x="72" y="200" fill="#9A9AA4" font-size="11" font-family="Segoe UI, Inter, Arial, sans-serif">CURRENT STREAK</text>
+  <text x="72" y="228" fill="{accent}" font-size="21" font-weight="700" font-family="Segoe UI, Inter, Arial, sans-serif">{cur_streak} day(s)</text>
+
+  <rect x="228" y="176" width="160" height="68" rx="14" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+  <text x="244" y="200" fill="#9A9AA4" font-size="11" font-family="Segoe UI, Inter, Arial, sans-serif">LONGEST STREAK</text>
+  <text x="244" y="228" fill="#FFFFFF" font-size="21" font-weight="700" font-family="Segoe UI, Inter, Arial, sans-serif">{long_streak} day(s)</text>
+
+  <rect x="400" y="176" width="160" height="68" rx="14" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+  <text x="416" y="200" fill="#9A9AA4" font-size="11" font-family="Segoe UI, Inter, Arial, sans-serif">COMPLETION</text>
+  <text x="416" y="228" fill="#30D158" font-size="21" font-weight="700" font-family="Segoe UI, Inter, Arial, sans-serif">{completion_label}</text>
+
+  <rect x="572" y="176" width="160" height="68" rx="14" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+  <text x="588" y="200" fill="#9A9AA4" font-size="11" font-family="Segoe UI, Inter, Arial, sans-serif">LIBRARY SPUN</text>
+  <text x="588" y="228" fill="#38BDF8" font-size="21" font-weight="700" font-family="Segoe UI, Inter, Arial, sans-serif">{explored_label}</text>
+
+  <rect x="744" y="176" width="160" height="68" rx="14" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+  <text x="760" y="200" fill="#9A9AA4" font-size="11" font-family="Segoe UI, Inter, Arial, sans-serif">PEAK HOUR</text>
+  <text x="760" y="228" fill="#FFFFFF" font-size="21" font-weight="700" font-family="Segoe UI, Inter, Arial, sans-serif">{peak_label}</text>
+
+  <rect x="56" y="264" width="540" height="222" rx="16" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+  <text x="74" y="290" fill="#9A9AA4" font-size="12" font-weight="700" letter-spacing="1.2" font-family="Segoe UI, Inter, Arial, sans-serif">14-DAY LISTENING TREND</text>
+  <svg x="74" y="298" width="504" height="182" viewBox="0 0 460 180">{trend_inner}</svg>
+
+  <rect x="614" y="264" width="290" height="222" rx="16" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+  <text x="632" y="290" fill="#9A9AA4" font-size="12" font-weight="700" letter-spacing="1.2" font-family="Segoe UI, Inter, Arial, sans-serif">24H LISTENING CLOCK</text>
+  <svg x="664" y="296" width="190" height="186" viewBox="0 0 230 230">{clock_inner}</svg>
+
+  <text x="56" y="520" fill="#9A9AA4" font-size="12" font-weight="700" letter-spacing="1.2" font-family="Segoe UI, Inter, Arial, sans-serif">TOP ARTISTS</text>
   {artists_svg}
-  <text x="476" y="294" fill="#9A9AA4" font-size="13" font-weight="700" letter-spacing="1.2" font-family="Segoe UI, Inter, Arial, sans-serif">TOP TRACKS</text>
+  <text x="488" y="520" fill="#9A9AA4" font-size="12" font-weight="700" letter-spacing="1.2" font-family="Segoe UI, Inter, Arial, sans-serif">TOP TRACKS</text>
   {tracks_svg}
-  <line x1="56" y1="490" x2="844" y2="490" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
-  <text x="56" y="516" fill="#8A8A94" font-size="12" font-family="Segoe UI, Inter, Arial, sans-serif">Offline-first local analytics · Zero telemetry</text>
+  <line x1="56" y1="734" x2="904" y2="734" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+  <text x="56" y="756" fill="#8A8A94" font-size="12" font-family="Segoe UI, Inter, Arial, sans-serif">Offline-first local analytics · Zero telemetry</text>
+  <text x="904" y="756" text-anchor="end" fill="#8A8A94" font-size="12" font-family="Segoe UI, Inter, Arial, sans-serif">Generated by Rustune</text>
 </svg>
 "##,
         plays = data.total_plays,
         cur_streak = data.current_streak_days,
         long_streak = data.longest_streak_days,
     )
+}
+
+fn strip_outer_svg_tag(svg: &str) -> &str {
+    let after_open = svg.find('>').map(|idx| &svg[idx + 1..]).unwrap_or(svg);
+    after_open
+        .rsplit_once("</svg>")
+        .map(|(inner, _)| inner)
+        .unwrap_or(after_open)
 }
 
 /// Resolves the preferred export folder (`Pictures` or `Downloads`, falling back

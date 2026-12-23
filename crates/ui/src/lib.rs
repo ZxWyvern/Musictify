@@ -1,6 +1,7 @@
 //! `rustune-ui` — glassmorphism theme engine, WCAG AA contrast helpers,
 //! and Performance Mode monitor backing the `rustune` MVP binary.
 
+pub mod charts;
 #[cfg(feature = "gui")]
 pub mod gui;
 #[cfg(feature = "gui")]

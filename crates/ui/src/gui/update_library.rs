@@ -41,6 +41,7 @@ impl RustuneApp {
                             self.remember_library_root(&path);
                             self.persist_settings();
                             self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                            self.sync_library_cache(&self.tracks.clone());
                             self.refresh_cached_lyrics_ids();
                             self.refresh_search();
                             self.status_message = format!(
@@ -204,6 +205,7 @@ impl RustuneApp {
                     }
                 }
                 self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                self.sync_library_cache(&self.tracks.clone());
                 self.refresh_search();
                 self.status_message = format!(
                     "Updated tags for {updated} track(s) in library ({tagged_files} audio file(s) tagged)."
@@ -308,6 +310,7 @@ impl RustuneApp {
                             self.db = new_db;
                             self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
                             self.playlists = self.db.list_playlists().unwrap_or_default();
+                            self.sync_library_cache(&self.tracks.clone());
                             self.refresh_cached_lyrics_ids();
                             self.refresh_search();
                         }
@@ -396,6 +399,9 @@ impl RustuneApp {
                         self.cached_lyrics_track_ids.remove(&track_id);
                         self.lyrics_fetching_track_ids.remove(&track_id);
                         self.failed_lyrics_track_ids.remove(&track_id);
+                        self.library_tracks_by_id.remove(&track_id);
+                        self.rebuild_group_counts();
+                        self.invalidate_stats_cache();
                         self.playlists = self.db.list_playlists().unwrap_or_default();
                         self.status_message =
                             "Deleted track from the library. The audio file stays on disk."
@@ -419,6 +425,7 @@ impl RustuneApp {
                     let first_artist = pl_tracks[0].artist.clone();
                     let first_path = pl_tracks[0].file_path.clone();
                     self.tracks = pl_tracks;
+                    self.rebuild_group_counts();
                     self.search_results = self.tracks.clone();
                     self.current_index = Some(0);
                     self.seek_secs = 0.0;
@@ -437,6 +444,7 @@ impl RustuneApp {
                     let artist = track.artist.clone();
                     let path = track.file_path.clone();
                     self.tracks = pl_tracks;
+                    self.rebuild_group_counts();
                     self.search_results = self.tracks.clone();
                     self.current_index = Some(index);
                     self.seek_secs = 0.0;

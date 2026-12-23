@@ -212,6 +212,7 @@ impl RustuneApp {
                     Ok(copied_path) => {
                         let _ = scan_directory(&self.db, &dest_dir);
                         self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                        self.sync_library_cache(&self.tracks.clone());
                         self.refresh_search();
                         self.manual_import_path.clear();
                         let msg = format!(
@@ -461,6 +462,7 @@ impl RustuneApp {
                                     }
                                 }
                                 self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                                self.sync_library_cache(&self.tracks.clone());
                                 self.refresh_search();
                                 if let Some(name) = report.playlist_name.clone() {
                                     let now_ms = now_epoch_ms();

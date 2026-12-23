@@ -343,6 +343,16 @@ impl AmbientBackground {
         format_hex_rgb(self.current_rgb())
     }
 
+    /// Returns the target un-scrimmed ambient color as `#RRGGBB`.
+    pub fn target_hex(&self) -> String {
+        let rgb = (
+            self.target_rgb.0.round().clamp(0.0, 255.0) as u8,
+            self.target_rgb.1.round().clamp(0.0, 255.0) as u8,
+            self.target_rgb.2.round().clamp(0.0, 255.0) as u8,
+        );
+        format_hex_rgb(rgb)
+    }
+
     /// Returns the current WCAG dark scrim alpha.
     pub fn scrim_alpha(&self) -> f32 {
         self.current_scrim

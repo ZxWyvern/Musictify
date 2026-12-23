@@ -20,6 +20,7 @@ impl RustuneApp {
                 if view == View::Search {
                     self.refresh_search();
                 }
+                self.refresh_stats_cache_if_needed();
             }
             Message::SetFilter(filter) => {
                 self.filter = filter;
@@ -267,6 +268,9 @@ impl RustuneApp {
             }
             Message::AmbientTick => {
                 self.ambient_bg.step(0.18);
+                if !self.ambient_bg.is_animating() {
+                    self.last_frame_at = None;
+                }
             }
             Message::ToggleReplayGain => {
                 self.replay_gain_enabled = !self.replay_gain_enabled;
@@ -325,7 +329,7 @@ impl RustuneApp {
                 }
             }
             Message::ExportRecapCard => {
-                let events = self.db.list_play_events(5_000).unwrap_or_default();
+                let events = self.db.list_play_events(10_000).unwrap_or_default();
                 let now_ms = now_epoch_ms();
                 let accent_hex = self.ambient_bg.current_hex();
                 let data = recap::build_recap_data(&events, &self.tracks, now_ms, &accent_hex);

@@ -309,6 +309,7 @@ impl RustuneApp {
             skipped: !completed && listened_ms < 30_000,
         };
         let _ = self.db.record_play_event(&event);
+        self.invalidate_stats_cache();
     }
 
     /// Reads optional ReplayGain tags for `path` and updates the live playback thread.

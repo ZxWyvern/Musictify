@@ -3251,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "rustune-audio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cpal",
  "ringbuf",
@@ -3264,7 +3264,7 @@ dependencies = [
 
 [[package]]
 name = "rustune-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3273,7 +3273,7 @@ dependencies = [
 
 [[package]]
 name = "rustune-downloader"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hex",
  "sha2",
@@ -3284,7 +3284,7 @@ dependencies = [
 
 [[package]]
 name = "rustune-library"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "lofty",
  "rayon",
@@ -3301,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "rustune-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "keyring",
  "rustune-core",
@@ -3311,14 +3311,14 @@ dependencies = [
 
 [[package]]
 name = "rustune-stats"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rustune-core",
 ]
 
 [[package]]
 name = "rustune-sync"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rustune-core",
  "thiserror 2.0.21",
@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "rustune-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",

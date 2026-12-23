@@ -1,13 +1,11 @@
 //! Left "Your Library" sidebar, right "Queue" panel, and shared list row widgets.
 
-use std::collections::BTreeMap;
-
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{button, column, container, mouse_area, row, scrollable, text, Column, Space};
 use iced::{mouse, Alignment, Color, Element, Length, Padding};
 use rustune_core::Track;
 
-use crate::gui_helpers::{monogram, track_artists_list};
+use crate::gui_helpers::monogram;
 use crate::hot_reload::Palette;
 use crate::icons;
 use crate::style;
@@ -77,7 +75,7 @@ impl RustuneApp {
 
         if self.filter == LibraryFilter::All || self.filter == LibraryFilter::Playlists {
             for (i, pl) in self.playlists.iter().enumerate() {
-                let real_count = self.tracks_for_playlist(&pl.id).len();
+                let real_count = self.playlist_track_count(&pl.id);
                 let sub = if real_count == 1 {
                     "Playlist, 1 track".to_string()
                 } else {
@@ -100,23 +98,17 @@ impl RustuneApp {
         }
 
         if self.filter == LibraryFilter::All || self.filter == LibraryFilter::Artists {
-            let mut artists: BTreeMap<String, usize> = BTreeMap::new();
-            for t in &self.tracks {
-                for artist in track_artists_list(t) {
-                    *artists.entry(artist).or_insert(0) += 1;
-                }
-            }
-            for (i, (name, count)) in artists.into_iter().enumerate() {
-                let sub = if count == 1 {
+            for (i, (name, count)) in self.cached_artist_counts.iter().enumerate() {
+                let sub = if *count == 1 {
                     "Artist, 1 song".to_string()
                 } else {
                     format!("Artist, {count} songs")
                 };
-                let art = text(monogram(&name)).size(13).color(Color::WHITE).into();
+                let art = text(monogram(name)).size(13).color(Color::WHITE).into();
                 let active = self
                     .selected_group
                     .as_ref()
-                    .is_some_and(|(by_a, g)| *by_a && g == &name);
+                    .is_some_and(|(by_a, g)| *by_a && g == name);
                 list = list.push(sidebar_item(
                     p,
                     SidebarItem {
@@ -126,20 +118,15 @@ impl RustuneApp {
                         radius: style::RADIUS_PILL,
                         art,
                         active,
-                        on_press: Message::SelectGroup(Some((true, name))),
+                        on_press: Message::SelectGroup(Some((true, name.clone()))),
                     },
                 ));
             }
         }
 
         if self.filter == LibraryFilter::Genres {
-            let mut genres: BTreeMap<String, usize> = BTreeMap::new();
-            for t in &self.tracks {
-                let key = t.genre.clone().unwrap_or_else(|| "Untagged".to_string());
-                *genres.entry(key).or_insert(0) += 1;
-            }
-            for (i, (name, count)) in genres.into_iter().enumerate() {
-                let sub = if count == 1 {
+            for (i, (name, count)) in self.cached_genre_counts.iter().enumerate() {
+                let sub = if *count == 1 {
                     "Genre, 1 song".to_string()
                 } else {
                     format!("Genre, {count} songs")
@@ -147,7 +134,7 @@ impl RustuneApp {
                 let active = self
                     .selected_group
                     .as_ref()
-                    .is_some_and(|(by_a, g)| !*by_a && g == &name);
+                    .is_some_and(|(by_a, g)| !*by_a && g == name);
                 list = list.push(sidebar_item(
                     p,
                     SidebarItem {
@@ -157,7 +144,7 @@ impl RustuneApp {
                         radius: 6.0,
                         art: icons::folder(18.0, p.text_secondary).into(),
                         active,
-                        on_press: Message::SelectGroup(Some((false, name))),
+                        on_press: Message::SelectGroup(Some((false, name.clone()))),
                     },
                 ));
             }
@@ -226,11 +213,19 @@ impl RustuneApp {
                     list = list.push(Space::new().height(8));
                 }
             }
+            const MAX_QUEUE_VISIBLE: usize = 120;
             list = list.push(text("Next up").size(13).color(p.text_primary));
+            let mut shown = 0usize;
+            let mut hidden = 0usize;
             for (idx, t) in self.tracks.iter().enumerate() {
                 if self.current_index == Some(idx) {
                     continue;
                 }
+                if shown >= MAX_QUEUE_VISIBLE {
+                    hidden += 1;
+                    continue;
+                }
+                shown += 1;
                 let is_dragging = self.dragging_queue_idx == Some(idx);
                 let is_drop_target = self.dragging_queue_idx.is_some()
                     && self.dragging_queue_idx != Some(idx)
@@ -243,6 +238,13 @@ impl RustuneApp {
                     is_dragging,
                     is_drop_target,
                 ));
+            }
+            if hidden > 0 {
+                list = list.push(
+                    text(format!("... +{hidden} more queued track(s)"))
+                        .size(11)
+                        .color(p.text_tertiary),
+                );
             }
             scrollable(container(list).padding(Padding {
                 right: 12.0,

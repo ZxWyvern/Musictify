@@ -120,6 +120,7 @@ impl RustuneApp {
         }
         if !self.performance_mode && self.ambient_bg.is_animating() {
             subs.push(iced::time::every(Duration::from_millis(50)).map(|_| Message::AmbientTick));
+            subs.push(window::frames().map(Message::FrameTick));
         }
         if self.is_importing {
             subs.push(
@@ -134,7 +135,6 @@ impl RustuneApp {
                 _ => None,
             }));
         }
-        subs.push(window::frames().map(Message::FrameTick));
         subs.push(window::open_events().map(Message::WindowOpened));
         subs.push(window::resize_events().map(|(_, size)| Message::WindowResized(size)));
         subs.push(event::listen_with(|ev, _, _| match ev {

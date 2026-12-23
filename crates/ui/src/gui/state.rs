@@ -1,6 +1,6 @@
 //! Application state struct, initialization, and pure state accessors.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -11,6 +11,7 @@ use rustune_library::LibraryDb;
 use rustune_platform::{SystemKeyringStore, TrayState};
 use rustune_sync::YtMusicSync;
 
+use crate::gui_helpers::{now_epoch_ms, track_artists_list};
 use crate::hot_reload::{Palette, ReloadOutcome, ThemeWatcher, DEFAULT_THEME_FILE};
 use crate::import_progress::{ImportItemProgress, ImportProgressHandle};
 use crate::importer::{self, DEFAULT_DOWNLOAD_DIR};
@@ -22,6 +23,8 @@ use crate::theme::{parse_hex_rgb, AmbientBackground, PerformanceMonitor};
 use crate::updater::AppUpdateInfo;
 
 use super::{LibraryFilter, View};
+
+pub(super) type GroupCounts = Vec<(String, usize)>;
 
 /// Cached/fetch status of lyrics for a track row badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +128,11 @@ pub struct RustuneApp {
     pub(super) yt_music_sync_status: Option<String>,
     pub(super) last_recap_export_path: Option<PathBuf>,
     pub(super) window_size: Size,
+    pub(super) library_tracks_by_id: HashMap<String, Track>,
+    pub(super) cached_artist_counts: GroupCounts,
+    pub(super) cached_genre_counts: GroupCounts,
+    pub(super) stats_revision: u64,
+    pub(super) stats_cache: Option<super::views_stats::StatsCacheSnapshot>,
 }
 
 impl RustuneApp {
@@ -269,6 +277,9 @@ impl RustuneApp {
             .cloned()
             .unwrap_or_else(|| "#121218".to_string());
         let ambient_bg = AmbientBackground::with_hex(&initial_hex);
+        let library_tracks_by_id: HashMap<String, Track> =
+            tracks.iter().map(|t| (t.id.clone(), t.clone())).collect();
+        let (cached_artist_counts, cached_genre_counts) = compute_group_counts(&tracks);
 
         Self {
             paths,
@@ -368,6 +379,11 @@ impl RustuneApp {
             yt_music_sync_status: None,
             last_recap_export_path: None,
             window_size: Size::new(1200.0, 760.0),
+            library_tracks_by_id,
+            cached_artist_counts,
+            cached_genre_counts,
+            stats_revision: 0,
+            stats_cache: None,
         }
     }
 
@@ -453,14 +469,71 @@ impl RustuneApp {
         }
     }
 
+    pub(super) fn sync_library_cache(&mut self, all_library: &[Track]) {
+        self.library_tracks_by_id = all_library
+            .iter()
+            .map(|t| (t.id.clone(), t.clone()))
+            .collect();
+        self.rebuild_group_counts();
+        self.invalidate_stats_cache();
+    }
+
+    pub(super) fn rebuild_group_counts(&mut self) {
+        let (artists, genres) = compute_group_counts(&self.tracks);
+        self.cached_artist_counts = artists;
+        self.cached_genre_counts = genres;
+    }
+
+    pub(super) fn invalidate_stats_cache(&mut self) {
+        self.stats_revision = self.stats_revision.wrapping_add(1);
+        if self.view == View::Stats {
+            self.refresh_stats_cache_if_needed();
+        }
+    }
+
+    pub(super) fn refresh_stats_cache_if_needed(&mut self) {
+        if self.view != View::Stats {
+            self.stats_cache = None;
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        let utc_day = now_ms.div_euclid(86_400_000);
+        let accent_hex = self.ambient_bg.target_hex();
+        let is_fresh = self.stats_cache.as_ref().is_some_and(|c| {
+            c.revision == self.stats_revision && c.utc_day == utc_day && c.accent_hex == accent_hex
+        });
+        if is_fresh {
+            return;
+        }
+        let events = self.db.list_play_events(10_000).unwrap_or_default();
+        self.stats_cache = Some(super::views_stats::build_stats_snapshot(
+            self.stats_revision,
+            now_ms,
+            utc_day,
+            &accent_hex,
+            &events,
+            &self.tracks,
+            &self.library_tracks_by_id,
+        ));
+    }
+
+    pub(super) fn playlist_track_count(&self, playlist_id: &str) -> usize {
+        let Some(pl) = self.playlists.iter().find(|p| p.id == playlist_id) else {
+            return 0;
+        };
+        pl.track_ids
+            .iter()
+            .filter(|id| self.library_tracks_by_id.contains_key(*id))
+            .count()
+    }
+
     pub(super) fn tracks_for_playlist(&self, playlist_id: &str) -> Vec<Track> {
         let Some(pl) = self.playlists.iter().find(|p| p.id == playlist_id) else {
             return Vec::new();
         };
-        let all = self.db.list_tracks(0, 500).unwrap_or_default();
         pl.track_ids
             .iter()
-            .filter_map(|id| all.iter().find(|t| &t.id == id).cloned())
+            .filter_map(|id| self.library_tracks_by_id.get(id).cloned())
             .collect()
     }
 
@@ -493,6 +566,19 @@ impl RustuneApp {
             }
         })
     }
+}
+
+pub(super) fn compute_group_counts(tracks: &[Track]) -> (GroupCounts, GroupCounts) {
+    let mut artists: BTreeMap<String, usize> = BTreeMap::new();
+    let mut genres: BTreeMap<String, usize> = BTreeMap::new();
+    for t in tracks {
+        for artist in track_artists_list(t) {
+            *artists.entry(artist).or_insert(0) += 1;
+        }
+        let genre = t.genre.as_deref().unwrap_or("Untagged").to_string();
+        *genres.entry(genre).or_insert(0) += 1;
+    }
+    (artists.into_iter().collect(), genres.into_iter().collect())
 }
 
 pub(super) fn resolve_track_lyrics_status(

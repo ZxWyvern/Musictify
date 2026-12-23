@@ -158,10 +158,18 @@ impl RustuneApp {
                         .unwrap_or(0);
                     self.sleeve_hex(idx)
                 });
+                if !self.ambient_color_cache.contains_key(&track_id)
+                    && self.ambient_color_cache.len() >= 256
+                {
+                    self.ambient_color_cache.clear();
+                }
                 self.ambient_color_cache
                     .insert(track_id.clone(), hex.clone());
                 if self.current_track().is_some_and(|t| t.id == track_id) {
                     self.ambient_bg.set_target_hex(&hex);
+                    if self.view == View::Stats {
+                        self.refresh_stats_cache_if_needed();
+                    }
                 }
             }
             Message::QueueDragStart(idx) => {
@@ -199,6 +207,7 @@ impl RustuneApp {
                             self.current_index = Some(cur - 1);
                         }
                     }
+                    self.rebuild_group_counts();
                     self.status_message = "Removed track from queue.".to_string();
                 }
             }
@@ -232,6 +241,9 @@ impl RustuneApp {
                 }
                 let lyrics_task = self.sync_lyrics_for_current_track(false);
                 let ambient_task = self.sync_ambient_color_for_current_track();
+                if self.view == View::Stats {
+                    self.refresh_stats_cache_if_needed();
+                }
                 return Task::batch([lyrics_task, ambient_task]);
             }
             Message::TogglePlayPause => {
@@ -263,6 +275,9 @@ impl RustuneApp {
                 self.advance_track(false);
                 let lyrics_task = self.sync_lyrics_for_current_track(false);
                 let ambient_task = self.sync_ambient_color_for_current_track();
+                if self.view == View::Stats {
+                    self.refresh_stats_cache_if_needed();
+                }
                 return Task::batch([lyrics_task, ambient_task]);
             }
             Message::PreviousTrack => {
@@ -287,6 +302,9 @@ impl RustuneApp {
                 }
                 let lyrics_task = self.sync_lyrics_for_current_track(false);
                 let ambient_task = self.sync_ambient_color_for_current_track();
+                if self.view == View::Stats {
+                    self.refresh_stats_cache_if_needed();
+                }
                 return Task::batch([lyrics_task, ambient_task]);
             }
             Message::CycleRepeat => {
