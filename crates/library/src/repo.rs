@@ -11,6 +11,14 @@ use rustune_core::{
 use crate::db::LibraryDb;
 use crate::error::LibraryError;
 
+/// Incremental-scan fingerprint for an already-indexed track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexedFileStamp {
+    pub size: u64,
+    pub modified_at_ms: i64,
+    pub content_hash: Option<String>,
+}
+
 /// Cached lyrics record stored in SQLite for offline playback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackLyrics {
@@ -478,19 +486,28 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// Loads `(file_size_bytes, modified_at_ms)` keyed by relative `file_path`
+    /// Loads indexed file metadata keyed by relative `file_path`
     /// for incremental scanning.
     pub(crate) fn load_indexed_file_stamps(
         &self,
-    ) -> Result<HashMap<String, (u64, i64)>, LibraryError> {
+    ) -> Result<HashMap<String, IndexedFileStamp>, LibraryError> {
         let conn = self.lock_conn()?;
-        let mut stmt =
-            conn.prepare("SELECT file_path, file_size_bytes, modified_at_ms FROM tracks")?;
+        let mut stmt = conn.prepare(
+            "SELECT file_path, file_size_bytes, modified_at_ms, content_hash FROM tracks",
+        )?;
         let rows = stmt.query_map([], |row| {
             let path: String = row.get(0)?;
             let size: i64 = row.get(1)?;
             let mtime: i64 = row.get(2)?;
-            Ok((path, (size.max(0) as u64, mtime)))
+            let content_hash: Option<String> = row.get(3)?;
+            Ok((
+                path,
+                IndexedFileStamp {
+                    size: size.max(0) as u64,
+                    modified_at_ms: mtime,
+                    content_hash,
+                },
+            ))
         })?;
         let mut map = HashMap::new();
         for row in rows {
