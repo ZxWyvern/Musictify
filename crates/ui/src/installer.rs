@@ -116,11 +116,6 @@ fn quiet_command(program: &str) -> Command {
     cmd
 }
 
-#[cfg(not(windows))]
-fn quiet_command(program: &str) -> Command {
-    Command::new(program)
-}
-
 /// Installs the current Rustune binary (and sibling CLI/GUI binary if present)
 /// into `opts.install_dir`, creates requested shortcuts, and registers the
 /// Windows Add/Remove Programs uninstaller under `HKCU`.
@@ -197,7 +192,10 @@ pub fn install_from_source_dir(
         }
     }
 
+    #[cfg(target_os = "windows")]
     let mut shortcuts_created = 0usize;
+    #[cfg(not(target_os = "windows"))]
+    let shortcuts_created = 0usize;
     #[cfg(target_os = "windows")]
     {
         if opts.create_start_menu_shortcut {
@@ -227,7 +225,10 @@ pub fn install_from_source_dir(
 /// Removes shortcuts, Windows `HKCU` uninstall registry entry, installed
 /// binaries, and optionally user data (`%APPDATA%\Rustune`).
 pub fn uninstall_rustune(opts: &UninstallOptions) -> Result<UninstallReport, String> {
+    #[cfg(target_os = "windows")]
     let mut removed_shortcuts = 0usize;
+    #[cfg(not(target_os = "windows"))]
+    let removed_shortcuts = 0usize;
 
     #[cfg(target_os = "windows")]
     {
