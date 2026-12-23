@@ -22,6 +22,7 @@ hardware-audio = ["rustune-audio/hardware-audio"]
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+hex = { workspace = true }
 iced = { workspace = true, optional = true }
 png = { version = "0.17", optional = true }
 rustune-audio = { workspace = true }
@@ -33,6 +34,7 @@ rustune-stats = { workspace = true }
 rustune-sync = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
