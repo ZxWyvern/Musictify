@@ -24,5 +24,8 @@ pub use queue::{
     QueueConfig, QueuedDownload, JITTER_PLAYLIST_THRESHOLD, MAX_CONCURRENT_DOWNLOADS,
 };
 pub use sanitize::sanitize_filename;
-pub use sidecar::{run_yt_dlp, YtDlpArgs, YtDlpOutput};
+pub use sidecar::{
+    run_yt_dlp, run_yt_dlp_with_timeout, YtDlpArgs, YtDlpOutput, DEFAULT_YTDLP_TIMEOUT,
+    MAX_SUBPROCESS_OUTPUT_BYTES,
+};
 pub use validator::validate_youtube_url;

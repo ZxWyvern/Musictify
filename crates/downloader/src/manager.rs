@@ -208,9 +208,16 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *yt-dlp_linux
     #[test]
     fn blocks_when_offline_strict_or_without_consent() {
         let dir = temp_dir("guards");
+        let payload = b"valid-binary";
+        let digest = sha256_hex(payload);
+
         let offline = SidecarManager::new(&dir, true, true);
         assert!(matches!(
             offline.download_url(),
+            Err(DownloadError::OfflineStrict)
+        ));
+        assert!(matches!(
+            offline.install_verified_binary(payload, &digest),
             Err(DownloadError::OfflineStrict)
         ));
 
@@ -218,6 +225,14 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *yt-dlp_linux
         assert!(matches!(
             no_consent.checksums_url(),
             Err(DownloadError::ConsentRequired)
+        ));
+        assert!(matches!(
+            no_consent.install_verified_binary(payload, &digest),
+            Err(DownloadError::ConsentRequired)
+        ));
+        assert!(matches!(
+            no_consent.rollback(),
+            Err(DownloadError::NoBackupAvailable)
         ));
 
         let _ = fs::remove_dir_all(&dir);
