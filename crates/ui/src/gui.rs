@@ -13,11 +13,11 @@ use iced::widget::{
     button, column, container, row, scrollable, slider, text, text_input, Column, Row,
 };
 use iced::{Background, Border, Color, Element, Length, Task, Theme};
-use rustune_audio::{AudioCommand, AudioEngine, PlaybackState};
-use rustune_core::{AudioPlayer, Playlist, PlaylistSource, RepeatMode, Track};
+use rustune_audio::{PlaybackCommand, PlaybackState, PlaybackThread};
+use rustune_core::{PlayEvent, Playlist, PlaylistSource, RepeatMode, Track};
 use rustune_downloader::{sanitize_filename, validate_youtube_url};
 use rustune_library::{scan_directory, LibraryDb};
-use rustune_stats::{compute_summary, smart_shuffle, SmartShuffleConfig};
+use rustune_stats::{compute_summary, is_valid_scrobble, smart_shuffle, SmartShuffleConfig};
 
 use crate::theme::{needs_dark_scrim, parse_hex_rgb};
 
@@ -62,7 +62,8 @@ pub enum Message {
 /// Root Iced application state.
 pub struct RustuneApp {
     db: LibraryDb,
-    engine: AudioEngine,
+    player: PlaybackThread,
+    active_started_at_ms: Option<i64>,
     tracks: Vec<Track>,
     search_results: Vec<Track>,
     playlists: Vec<Playlist>,
@@ -115,9 +116,13 @@ impl RustuneApp {
         let playlists = db.list_playlists().unwrap_or_default();
         let current_index = if tracks.is_empty() { None } else { Some(0) };
 
+        let player = PlaybackThread::spawn().expect("audio worker thread should spawn");
+        let _ = player.send(PlaybackCommand::SetVolume(0.75));
+
         Self {
             db,
-            engine: AudioEngine::new(),
+            player,
+            active_started_at_ms: None,
             search_results: tracks.clone(),
             playlists,
             tracks,
@@ -197,26 +202,32 @@ impl RustuneApp {
                 self.status_message = "Downloader disclaimer accepted.".to_string();
             }
             Message::PlayTrack(index) => {
+                self.record_active_play_event(false);
                 if let Some(track) = self.tracks.get(index) {
                     self.current_index = Some(index);
                     self.seek_secs = 0.0;
-                    let _ = self.engine.play(&track.file_path);
+                    self.active_started_at_ms = Some(now_epoch_ms());
+                    let _ = self.player.play_file(&track.file_path);
                     self.status_message =
                         format!("Now playing: {} — {}", track.title, track.artist);
                 }
             }
             Message::TogglePlayPause => {
-                if self.engine.state() == PlaybackState::Playing {
-                    let _ = self.engine.apply(AudioCommand::Pause);
+                let state = self.player.state();
+                if state == PlaybackState::Playing {
+                    let _ = self.player.send(PlaybackCommand::Pause);
                 } else if let Some(track) = self.current_track().cloned() {
-                    if self.engine.state() == PlaybackState::Stopped {
-                        let _ = self.engine.play(&track.file_path);
+                    if state == PlaybackState::Stopped {
+                        self.active_started_at_ms = Some(now_epoch_ms());
+                        let _ = self.player.play_file(&track.file_path);
                     } else {
-                        let _ = self.engine.apply(AudioCommand::Play);
+                        let _ = self.player.send(PlaybackCommand::Resume);
                     }
                 }
             }
             Message::NextTrack => {
+                let snap = self.player.snapshot();
+                self.record_active_play_event(snap.finished);
                 if !self.tracks.is_empty() {
                     let next = match (self.current_index, self.repeat_mode) {
                         (Some(i), RepeatMode::One) => i,
@@ -227,11 +238,13 @@ impl RustuneApp {
                     self.current_index = Some(next);
                     self.seek_secs = 0.0;
                     if let Some(track) = self.tracks.get(next) {
-                        let _ = self.engine.play(&track.file_path);
+                        self.active_started_at_ms = Some(now_epoch_ms());
+                        let _ = self.player.play_file(&track.file_path);
                     }
                 }
             }
             Message::PreviousTrack => {
+                self.record_active_play_event(false);
                 if !self.tracks.is_empty() {
                     let prev = match self.current_index {
                         Some(0) | None => 0,
@@ -240,7 +253,8 @@ impl RustuneApp {
                     self.current_index = Some(prev);
                     self.seek_secs = 0.0;
                     if let Some(track) = self.tracks.get(prev) {
-                        let _ = self.engine.play(&track.file_path);
+                        self.active_started_at_ms = Some(now_epoch_ms());
+                        let _ = self.player.play_file(&track.file_path);
                     }
                 }
             }
@@ -274,12 +288,12 @@ impl RustuneApp {
             Message::SeekChanged(secs) => {
                 self.seek_secs = secs;
                 let _ = self
-                    .engine
-                    .apply(AudioCommand::SeekMs((secs * 1000.0) as u64));
+                    .player
+                    .send(PlaybackCommand::SeekMs((secs * 1000.0) as u64));
             }
             Message::VolumeChanged(vol) => {
                 self.volume = vol;
-                let _ = self.engine.apply(AudioCommand::SetVolume(vol));
+                let _ = self.player.send(PlaybackCommand::SetVolume(vol));
             }
             Message::SearchQueryChanged(query) => {
                 self.search_query = query;
@@ -387,6 +401,34 @@ impl RustuneApp {
             }
         }
         Task::none()
+    }
+
+    fn record_active_play_event(&mut self, completed: bool) {
+        let Some(started_at_ms) = self.active_started_at_ms.take() else {
+            return;
+        };
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        let snap = self.player.snapshot();
+        let wall_elapsed_ms = now_epoch_ms().saturating_sub(started_at_ms).max(0) as u64;
+        let listened_ms = snap.position_ms.max(wall_elapsed_ms);
+        let duration_ms = snap.duration_ms.max(track.duration_ms);
+        if listened_ms < 1_000 {
+            return;
+        }
+        let valid = is_valid_scrobble(listened_ms, duration_ms);
+        let event = PlayEvent {
+            id: format!("ev-{started_at_ms}-{}", track.id),
+            track_id: track.id,
+            artist: track.artist,
+            started_at_ms,
+            listened_ms,
+            duration_ms,
+            completed: completed || valid,
+            skipped: !completed && listened_ms < 30_000,
+        };
+        let _ = self.db.record_play_event(&event);
     }
 
     fn refresh_search(&mut self) {
@@ -510,9 +552,18 @@ impl RustuneApp {
             View::Formats => self.view_grouped(false),
         };
 
-        let status_bar = text(&self.status_message)
-            .size(11)
-            .color(Color::from_rgb8(161, 161, 170));
+        let snap = self.player.snapshot();
+        let mode = if snap.hardware_audio {
+            "cpal"
+        } else {
+            "headless"
+        };
+        let status_bar = text(format!(
+            "{}  |  audio: {mode} · underruns={}",
+            self.status_message, snap.underruns
+        ))
+        .size(11)
+        .color(Color::from_rgb8(161, 161, 170));
 
         container(
             column![container(body).height(Length::Fill), status_bar]
@@ -549,7 +600,7 @@ impl RustuneApp {
                 button(text("Smart Shuffle").size(12))
                     .padding([8, 12])
                     .on_press(Message::SmartShuffle),
-                button(text(if self.engine.state() == PlaybackState::Playing {
+                button(text(if self.player.state() == PlaybackState::Playing {
                     "Pause"
                 } else {
                     "Play"
@@ -856,7 +907,7 @@ impl RustuneApp {
             RepeatMode::All => "Repeat: All",
             RepeatMode::One => "Repeat: One",
         };
-        let play_label = if self.engine.state() == PlaybackState::Playing {
+        let play_label = if self.player.state() == PlaybackState::Playing {
             "Pause"
         } else {
             "Play"

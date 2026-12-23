@@ -17,6 +17,7 @@ required-features = ["gui"]
 [features]
 default = []
 gui = ["dep:iced"]
+hardware-audio = ["rustune-audio/hardware-audio"]
 
 [dependencies]
 anyhow = { workspace = true }
