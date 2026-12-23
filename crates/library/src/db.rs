@@ -99,7 +99,7 @@ impl LibraryDb {
                 continue;
             }
 
-            let backup_path = self.create_backup_if_file(migration.version)?;
+            let backup_path = self.create_backup_if_file(&conn, migration.version)?;
 
             let tx = conn.transaction()?;
             let result = (|| -> Result<(), rusqlite::Error> {
@@ -124,6 +124,9 @@ impl LibraryDb {
                     (self.path.as_deref(), backup_path.as_deref())
                 {
                     if bak_path.exists() {
+                        for suffix in ["-wal", "-shm"] {
+                            let _ = fs::remove_file(format!("{}{}", db_path.display(), suffix));
+                        }
                         let _ = fs::copy(bak_path, db_path);
                     }
                 }
@@ -159,7 +162,11 @@ impl LibraryDb {
         Ok(())
     }
 
-    fn create_backup_if_file(&self, version: u32) -> Result<Option<PathBuf>, LibraryError> {
+    fn create_backup_if_file(
+        &self,
+        conn: &Connection,
+        version: u32,
+    ) -> Result<Option<PathBuf>, LibraryError> {
         let Some(db_path) = self.path.as_deref() else {
             return Ok(None);
         };
@@ -168,7 +175,14 @@ impl LibraryDb {
         }
         let backup_name = format!("{}.bak.{version}", db_path.display());
         let backup_path = PathBuf::from(backup_name);
-        fs::copy(db_path, &backup_path)?;
+        if backup_path.exists() {
+            fs::remove_file(&backup_path)?;
+        }
+        // Snapshot via VACUUM INTO so WAL pages are included consistently.
+        conn.execute(
+            "VACUUM INTO ?1",
+            params![backup_path.to_string_lossy().as_ref()],
+        )?;
         Ok(Some(backup_path))
     }
 }

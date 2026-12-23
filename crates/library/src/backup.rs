@@ -60,14 +60,18 @@ pub fn export_musicbak(
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
-    // Flush WAL pages cleanly by copying the main file after checkpointing via a lock.
+    // Snapshot via VACUUM INTO so all WAL transactions are flushed consistently.
+    let dest_db = bundle_dir.join(DB_FILE);
+    if dest_db.exists() {
+        fs::remove_file(&dest_db)?;
+    }
     {
         let conn = db.lock_conn()?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        conn.execute(
+            "VACUUM INTO ?1",
+            rusqlite::params![dest_db.to_string_lossy().as_ref()],
+        )?;
     }
-
-    let dest_db = bundle_dir.join(DB_FILE);
-    fs::copy(source_db, &dest_db)?;
 
     let config_json = serde_json::to_string_pretty(config)?;
     fs::write(bundle_dir.join(CONFIG_FILE), config_json)?;
@@ -115,16 +119,12 @@ pub fn import_musicbak(
             "refusing to import backup marked as containing credentials".to_string(),
         ));
     }
-    if manifest.db_filename.contains("..")
-        || manifest.db_filename.contains('/')
-        || manifest.db_filename.contains('\\')
-    {
-        return Err(LibraryError::InvalidPath(
-            "invalid database filename in backup manifest".to_string(),
-        ));
-    }
 
-    let src_db = bundle_dir.join(&manifest.db_filename);
+    let canonical_bundle = fs::canonicalize(bundle_dir)?;
+    let src_db = resolve_safe_bundle_file(&canonical_bundle, &manifest.db_filename, DB_FILE)?;
+    let config_path =
+        resolve_safe_bundle_file(&canonical_bundle, &manifest.config_filename, CONFIG_FILE)?;
+
     if !src_db.exists() {
         return Err(LibraryError::InvalidPath(format!(
             "backup database file missing: {}",
@@ -133,17 +133,35 @@ pub fn import_musicbak(
     }
 
     let target_db_path = target_db_path.as_ref().to_path_buf();
-    if let Some(parent) = target_db_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+    let target_parent = target_db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(target_parent)?;
+
+    let staging_db = target_parent.join(format!(
+        ".rustune-restore-{}-{}.tmp",
+        std::process::id(),
+        manifest.created_at_ms
+    ));
+    let _ = fs::remove_file(&staging_db);
+    fs::copy(&src_db, &staging_db)?;
+
+    // Validate integrity and run any pending migrations on the staging DB before
+    // touching the live destination database.
+    let validation = LibraryDb::open(&staging_db);
+    if let Err(err) = validation {
+        let _ = fs::remove_file(&staging_db);
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{}", staging_db.display(), suffix));
         }
+        return Err(err);
     }
-    fs::copy(&src_db, &target_db_path)?;
+    drop(validation);
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{}", staging_db.display(), suffix));
+    }
 
-    // Opening via LibraryDb validates integrity and applies any pending migrations.
-    let _restored = LibraryDb::open(&target_db_path)?;
-
-    let config_path = bundle_dir.join(&manifest.config_filename);
     let config: AppConfig = if config_path.exists() {
         let raw = fs::read_to_string(&config_path)?;
         serde_json::from_str(&raw)?
@@ -151,7 +169,49 @@ pub fn import_musicbak(
         AppConfig::default()
     };
 
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{}", target_db_path.display(), suffix));
+    }
+    if target_db_path.exists() {
+        fs::remove_file(&target_db_path)?;
+    }
+    fs::rename(&staging_db, &target_db_path)?;
+
     Ok((manifest, config, target_db_path))
+}
+
+fn resolve_safe_bundle_file(
+    canonical_bundle: &Path,
+    manifest_name: &str,
+    expected_name: &str,
+) -> Result<PathBuf, LibraryError> {
+    if manifest_name != expected_name
+        || manifest_name.contains("..")
+        || manifest_name.contains('/')
+        || manifest_name.contains('\\')
+    {
+        return Err(LibraryError::InvalidPath(format!(
+            "invalid filename '{manifest_name}' in backup manifest (expected '{expected_name}')"
+        )));
+    }
+
+    let candidate = canonical_bundle.join(manifest_name);
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(LibraryError::InvalidPath(format!(
+                "refusing symlink in backup bundle: {}",
+                candidate.display()
+            )));
+        }
+        let canonical_file = fs::canonicalize(&candidate)?;
+        if !canonical_file.starts_with(canonical_bundle) {
+            return Err(LibraryError::InvalidPath(format!(
+                "backup file escapes bundle directory: {}",
+                candidate.display()
+            )));
+        }
+    }
+    Ok(candidate)
 }
 
 #[cfg(test)]
@@ -235,5 +295,24 @@ mod tests {
 
         let target = dir.path().join("out.db");
         assert!(import_musicbak(&bundle, &target).is_err());
+
+        // Reject config_filename path traversal too and keep existing target intact.
+        fs::write(&target, b"existing-valid-db").unwrap();
+        let config_traversal = BackupManifest {
+            format_version: MUSICBAK_FORMAT_VERSION,
+            schema_version: 4,
+            created_at_ms: 0,
+            contains_credentials: false,
+            db_filename: DB_FILE.to_string(),
+            config_filename: "../secrets.json".to_string(),
+        };
+        fs::write(bundle.join(DB_FILE), b"corrupt-db").unwrap();
+        fs::write(
+            bundle.join(MANIFEST_FILE),
+            serde_json::to_string(&config_traversal).unwrap(),
+        )
+        .unwrap();
+        assert!(import_musicbak(&bundle, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"existing-valid-db");
     }
 }
