@@ -8,11 +8,12 @@
 //! - Right "Queue" panel (toggleable)
 //! - Flush bottom player bar with icon transport and slim seek/volume bars
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iced::alignment::{Horizontal, Vertical};
+use iced::keyboard;
 use iced::widget::{
     button, column, container, mouse_area, progress_bar, row, rule, scrollable, slider, text,
     text_input, Column, Row, Space,
@@ -21,15 +22,21 @@ use iced::{
     event, mouse, window, Alignment, Color, Element, Length, Padding, Subscription, Task, Theme,
 };
 use rustune_audio::{PlaybackCommand, PlaybackState, PlaybackThread};
+use rustune_core::normalizer::split_artists;
 use rustune_core::{
-    DownloadItem, DownloadStatus, PlayEvent, Playlist, PlaylistSource, RepeatMode, Track,
+    AppConfig, DownloadItem, DownloadStatus, PlayEvent, Playlist, PlaylistSource, RepeatMode, Track,
 };
 use rustune_downloader::{sanitize_filename, validate_youtube_url};
-use rustune_library::{scan_directory, LibraryDb};
+use rustune_library::{
+    export_m3u8, export_musicbak, import_musicbak, match_m3u8_to_library, parse_m3u8,
+    read_audio_metadata, scan_directory, write_audio_metadata, AudioMetadata, LibraryDb,
+};
+use rustune_platform::TrayState;
 use rustune_stats::{compute_summary, is_valid_scrobble};
 
 use crate::gui_helpers::{
-    format_duration_ms, monogram, now_epoch_ms, shuffle_queue_preserving_current, truncate_label,
+    format_duration_ms, monogram, now_epoch_ms, shuffle_queue_preserving_current,
+    track_artists_list, truncate_label,
 };
 
 use crate::hot_reload::{Palette, ReloadOutcome, ThemeWatcher, DEFAULT_THEME_FILE};
@@ -55,6 +62,7 @@ pub enum View {
     Artists,
     Formats,
     Lyrics,
+    TagEditor,
 }
 
 /// Filter chip shared by the Home stage and Your Library sidebar.
@@ -145,6 +153,20 @@ pub enum Message {
     RemoveFromPlaylist(String, String),
     DeleteTrack(String),
     AddCurrentToPlaylist(String),
+    SelectGroup(Option<(bool, String)>),
+    ToggleTagSelectTrack(String),
+    SelectAllTagTracks,
+    ClearTagTrackSelection,
+    BulkArtistChanged(String),
+    BulkAlbumChanged(String),
+    BulkGenreChanged(String),
+    ApplyBulkTags,
+    M3u8PathChanged(String),
+    ExportSelectedPlaylistM3u8,
+    ImportM3u8IntoPlaylist,
+    BackupPathChanged(String),
+    ExportMusicbakBackup,
+    RestoreMusicbakBackup,
 }
 
 /// Root Iced application state.
@@ -218,6 +240,14 @@ pub struct RustuneApp {
     lyrics_error: Option<String>,
     last_lyrics_line_idx: Option<usize>,
     lyrics_scroll_id: iced::widget::Id,
+    tray_state: TrayState,
+    selected_group: Option<(bool, String)>,
+    selected_tag_track_ids: HashSet<String>,
+    bulk_artist_input: String,
+    bulk_album_input: String,
+    bulk_genre_input: String,
+    m3u8_path_input: String,
+    backup_path_input: String,
 }
 
 impl Default for RustuneApp {
@@ -342,6 +372,17 @@ impl RustuneApp {
         let show_install_wizard = !app_settings.setup_completed
             && !installer::is_running_from_install_dir(&effective_install_dir);
 
+        let m3u8_default = paths
+            .data_dir
+            .join("playlist.m3u8")
+            .to_string_lossy()
+            .into_owned();
+        let backup_default = paths
+            .data_dir
+            .join("rustune-backup.musicbak")
+            .to_string_lossy()
+            .into_owned();
+
         Self {
             paths,
             db,
@@ -418,6 +459,14 @@ impl RustuneApp {
             lyrics_error: None,
             last_lyrics_line_idx: None,
             lyrics_scroll_id: iced::widget::Id::new("lyrics_scroll"),
+            tray_state: TrayState::default(),
+            selected_group: None,
+            selected_tag_track_ids: HashSet::new(),
+            bulk_artist_input: String::new(),
+            bulk_album_input: String::new(),
+            bulk_genre_input: String::new(),
+            m3u8_path_input: m3u8_default,
+            backup_path_input: backup_default,
         }
     }
 
@@ -602,7 +651,12 @@ impl RustuneApp {
         self.last_completed_count = self.player.snapshot().completed_count;
         self.player.clear_error();
         match self.player.play_file(&resolved) {
-            Ok(()) => true,
+            Ok(()) => {
+                let track = self.current_track().cloned();
+                self.tray_state.set_track(track.as_ref());
+                self.tray_state.set_playing(true);
+                true
+            }
             Err(err) => {
                 let message = format!("Could not start playback: {err}");
                 tracing::error!(error = %err, path = %resolved.display(), "failed to start playback");
@@ -637,6 +691,18 @@ impl RustuneApp {
                 _ => None,
             }));
         }
+        subs.push(event::listen_with(|ev, _, _| match ev {
+            event::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(named),
+                ..
+            }) => match named {
+                keyboard::key::Named::MediaPlayPause => Some(Message::TogglePlayPause),
+                keyboard::key::Named::MediaTrackNext => Some(Message::NextTrack),
+                keyboard::key::Named::MediaTrackPrevious => Some(Message::PreviousTrack),
+                _ => None,
+            },
+            _ => None,
+        }));
         Subscription::batch(subs)
     }
 
@@ -1092,6 +1158,7 @@ impl RustuneApp {
                 let state = self.player.state();
                 if state == PlaybackState::Playing {
                     let _ = self.player.send(PlaybackCommand::Pause);
+                    self.tray_state.set_playing(false);
                     self.status_message = "Paused.".to_string();
                 } else if let Some(track) = self.current_track().cloned() {
                     if state == PlaybackState::Stopped {
@@ -1102,6 +1169,8 @@ impl RustuneApp {
                         }
                     } else {
                         let _ = self.player.send(PlaybackCommand::Resume);
+                        self.tray_state.set_track(Some(&track));
+                        self.tray_state.set_playing(true);
                         self.status_message =
                             format!("Playing {} by {}", track.title, track.artist);
                     }
@@ -1769,6 +1838,214 @@ impl RustuneApp {
             Message::RequestDelete(key) => {
                 self.pending_delete = Some(key);
             }
+            Message::SelectGroup(group) => {
+                if let Some((by_artist, _)) = &group {
+                    self.view = if *by_artist {
+                        View::Artists
+                    } else {
+                        View::Formats
+                    };
+                }
+                self.selected_group = group;
+            }
+            Message::ToggleTagSelectTrack(id) => {
+                if !self.selected_tag_track_ids.remove(&id) {
+                    self.selected_tag_track_ids.insert(id);
+                }
+            }
+            Message::SelectAllTagTracks => {
+                self.selected_tag_track_ids = self.tracks.iter().map(|t| t.id.clone()).collect();
+            }
+            Message::ClearTagTrackSelection => {
+                self.selected_tag_track_ids.clear();
+            }
+            Message::BulkArtistChanged(val) => {
+                self.bulk_artist_input = val;
+            }
+            Message::BulkAlbumChanged(val) => {
+                self.bulk_album_input = val;
+            }
+            Message::BulkGenreChanged(val) => {
+                self.bulk_genre_input = val;
+            }
+            Message::ApplyBulkTags => {
+                if self.selected_tag_track_ids.is_empty() {
+                    self.status_message = "Select at least one track to edit tags.".to_string();
+                    return Task::none();
+                }
+                let artist_in = self.bulk_artist_input.trim().to_string();
+                let album_in = self.bulk_album_input.trim().to_string();
+                let genre_in = self.bulk_genre_input.trim().to_string();
+                if artist_in.is_empty() && album_in.is_empty() && genre_in.is_empty() {
+                    self.status_message =
+                        "Enter at least one field (Artist, Album, or Genre) to apply.".to_string();
+                    return Task::none();
+                }
+                let mut updated = 0usize;
+                let mut tagged_files = 0usize;
+                let ids = self.selected_tag_track_ids.clone();
+                for mut track in self.tracks.clone() {
+                    if !ids.contains(&track.id) {
+                        continue;
+                    }
+                    if !artist_in.is_empty() {
+                        track.artists = split_artists(&artist_in);
+                        track.artist = artist_in.clone();
+                    }
+                    if !album_in.is_empty() {
+                        track.album = Some(album_in.clone());
+                    }
+                    if !genre_in.is_empty() {
+                        track.genre = Some(genre_in.clone());
+                    }
+                    if self.db.upsert_track(&track).is_ok() {
+                        updated += 1;
+                    }
+                    if let Some(audio_path) = self.resolve_track_path(&track.file_path) {
+                        let existing = read_audio_metadata(&audio_path);
+                        let meta = AudioMetadata {
+                            title: existing.title.or_else(|| Some(track.title.clone())),
+                            artist: if artist_in.is_empty() {
+                                existing.artist
+                            } else {
+                                Some(artist_in.clone())
+                            },
+                            album: if album_in.is_empty() {
+                                existing.album
+                            } else {
+                                Some(album_in.clone())
+                            },
+                            genre: if genre_in.is_empty() {
+                                existing.genre
+                            } else {
+                                Some(genre_in.clone())
+                            },
+                            duration_ms: existing.duration_ms,
+                            has_cover_art: existing.has_cover_art,
+                        };
+                        if write_audio_metadata(&audio_path, &meta).is_ok() {
+                            tagged_files += 1;
+                        }
+                    }
+                }
+                self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                self.refresh_search();
+                self.status_message = format!(
+                    "Updated tags for {updated} track(s) in library ({tagged_files} audio file(s) tagged)."
+                );
+            }
+            Message::M3u8PathChanged(val) => {
+                self.m3u8_path_input = val;
+            }
+            Message::ExportSelectedPlaylistM3u8 => {
+                let out_path = PathBuf::from(self.m3u8_path_input.trim().trim_matches('"'));
+                let Some(pl) = self
+                    .selected_playlist_id
+                    .as_deref()
+                    .and_then(|id| self.playlists.iter().find(|p| p.id == id))
+                    .or_else(|| self.playlists.first())
+                else {
+                    self.status_message = "Create or select a playlist to export.".to_string();
+                    return Task::none();
+                };
+                let pl_tracks = self.tracks_for_playlist(&pl.id);
+                let content = export_m3u8(&pl.name, &pl_tracks);
+                match std::fs::write(&out_path, content) {
+                    Ok(()) => {
+                        self.status_message = format!(
+                            "Exported {} track(s) to {}.",
+                            pl_tracks.len(),
+                            out_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("M3U8 export failed: {err}");
+                    }
+                }
+            }
+            Message::ImportM3u8IntoPlaylist => {
+                let file_path = PathBuf::from(self.m3u8_path_input.trim().trim_matches('"'));
+                let raw = match std::fs::read_to_string(&file_path) {
+                    Ok(raw) => raw,
+                    Err(err) => {
+                        self.status_message = format!("Could not read M3U8: {err}");
+                        return Task::none();
+                    }
+                };
+                let entries = parse_m3u8(&raw);
+                let report = match_m3u8_to_library(&entries, &self.tracks);
+                let now_ms = now_epoch_ms();
+                let name = file_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Imported Playlist")
+                    .to_string();
+                let pl_id = format!("pl-m3u8-{now_ms}");
+                let pl = Playlist {
+                    id: pl_id.clone(),
+                    name: name.clone(),
+                    description: Some("Imported from .m3u8".to_string()),
+                    source: PlaylistSource::Imported {
+                        source_path: Some(file_path.to_string_lossy().into_owned()),
+                    },
+                    track_ids: Vec::new(),
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                };
+                if let Err(err) = self.db.create_playlist(&pl) {
+                    self.status_message = format!("Could not create playlist: {err}");
+                    return Task::none();
+                }
+                for track_id in &report.matched_track_ids {
+                    let _ = self.db.add_track_to_playlist(&pl_id, track_id);
+                }
+                self.playlists = self.db.list_playlists().unwrap_or_default();
+                self.status_message = format!(
+                    "Imported '{name}': {} matched, {} unmatched.",
+                    report.matched_track_ids.len(),
+                    report.unmatched_entries.len()
+                );
+            }
+            Message::BackupPathChanged(val) => {
+                self.backup_path_input = val;
+            }
+            Message::ExportMusicbakBackup => {
+                let out_path = PathBuf::from(self.backup_path_input.trim().trim_matches('"'));
+                match export_musicbak(&self.db, &out_path, &AppConfig::default()) {
+                    Ok(manifest) => {
+                        self.status_message = format!(
+                            "Backup exported (schema v{}) to {}.",
+                            manifest.schema_version,
+                            out_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Backup export failed: {err}");
+                    }
+                }
+            }
+            Message::RestoreMusicbakBackup => {
+                let bundle_path = PathBuf::from(self.backup_path_input.trim().trim_matches('"'));
+                match import_musicbak(&bundle_path, &self.paths.db_path) {
+                    Ok((manifest, _, restored_path)) => {
+                        if let Ok(new_db) = LibraryDb::open(&restored_path) {
+                            self.db = new_db;
+                            self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                            self.playlists = self.db.list_playlists().unwrap_or_default();
+                            self.refresh_search();
+                        }
+                        self.status_message = format!(
+                            "Restored backup (schema v{}) from {}.",
+                            manifest.schema_version,
+                            bundle_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Backup restore failed: {err}");
+                    }
+                }
+            }
             Message::CancelDelete => {
                 self.pending_delete = None;
             }
@@ -2380,6 +2657,18 @@ impl RustuneApp {
         .style(move |_, status| style::icon_button(p, self.hot_reload_enabled, status))
         .on_press(Message::ToggleHotReload);
 
+        let tags_btn = button(icons::music(
+            17.0,
+            if self.view == View::TagEditor {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, self.view == View::TagEditor, status))
+        .on_press(Message::Navigate(View::TagEditor));
+
         let uninstall_btn = button(icons::trash(
             16.0,
             if self.show_uninstall_view {
@@ -2436,6 +2725,7 @@ impl RustuneApp {
         let right = row![
             offline_btn,
             stats_btn,
+            tags_btn,
             blur_btn,
             hot_btn,
             uninstall_btn,
@@ -2547,11 +2837,13 @@ impl RustuneApp {
             }
         }
 
-        // Grouped artists (circular avatar tiles matching reference).
+        // Grouped artists (collaboration-aware F-21).
         if self.filter == LibraryFilter::All || self.filter == LibraryFilter::Artists {
             let mut artists: BTreeMap<String, usize> = BTreeMap::new();
             for t in &self.tracks {
-                *artists.entry(t.artist.clone()).or_insert(0) += 1;
+                for artist in track_artists_list(t) {
+                    *artists.entry(artist).or_insert(0) += 1;
+                }
             }
             for (i, (name, count)) in artists.into_iter().enumerate() {
                 let sub = if count == 1 {
@@ -2560,22 +2852,26 @@ impl RustuneApp {
                     format!("Artist, {count} songs")
                 };
                 let art = text(monogram(&name)).size(13).color(Color::WHITE).into();
+                let active = self
+                    .selected_group
+                    .as_ref()
+                    .is_some_and(|(by_a, g)| *by_a && g == &name);
                 list = list.push(sidebar_item(
                     p,
                     SidebarItem {
-                        title: name,
+                        title: name.clone(),
                         subtitle: sub,
                         tint: self.sleeve_color(i + 2),
                         radius: style::RADIUS_PILL,
                         art,
-                        active: false,
-                        on_press: Message::Navigate(View::Artists),
+                        active,
+                        on_press: Message::SelectGroup(Some((true, name))),
                     },
                 ));
             }
         }
 
-        // Grouped genres (folder tiles matching reference).
+        // Grouped genres (F-22).
         if self.filter == LibraryFilter::Genres {
             let mut genres: BTreeMap<String, usize> = BTreeMap::new();
             for t in &self.tracks {
@@ -2588,16 +2884,20 @@ impl RustuneApp {
                 } else {
                     format!("Genre, {count} songs")
                 };
+                let active = self
+                    .selected_group
+                    .as_ref()
+                    .is_some_and(|(by_a, g)| !*by_a && g == &name);
                 list = list.push(sidebar_item(
                     p,
                     SidebarItem {
-                        title: name,
+                        title: name.clone(),
                         subtitle: sub,
                         tint: self.sleeve_color(i),
                         radius: 6.0,
                         art: icons::folder(18.0, p.text_secondary).into(),
-                        active: false,
-                        on_press: Message::Navigate(View::Formats),
+                        active,
+                        on_press: Message::SelectGroup(Some((false, name))),
                     },
                 ));
             }
@@ -2631,6 +2931,7 @@ impl RustuneApp {
             View::Artists => self.view_grouped(true),
             View::Formats => self.view_grouped(false),
             View::Lyrics => self.view_lyrics(),
+            View::TagEditor => self.view_tag_editor(),
         };
 
         let status = text(&self.status_message).size(11).color(p.text_tertiary);
@@ -3985,14 +4286,91 @@ impl RustuneApp {
 
     fn view_grouped(&self, by_artist: bool) -> Element<'_, Message> {
         let p = &self.palette;
+        if let Some((group_is_artist, group_name)) = &self.selected_group {
+            if *group_is_artist == by_artist {
+                let matching: Vec<(usize, &Track)> = self
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        if by_artist {
+                            track_artists_list(t)
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(group_name))
+                        } else {
+                            t.genre.as_deref().unwrap_or("Untagged") == group_name
+                        }
+                    })
+                    .collect();
+
+                let mut header = row![
+                    button(text("<- Back").size(12).color(p.text_secondary))
+                        .padding([6, 12])
+                        .style(move |_, status| style::create_pill_button(p, status))
+                        .on_press(Message::SelectGroup(None)),
+                    text(group_name).size(24).color(p.text_primary),
+                    Space::new().width(Length::Fill),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center);
+
+                if let Some((first_idx, _)) = matching.first() {
+                    header = header.push(
+                        button(text("Play").size(12))
+                            .padding([7, 16])
+                            .style(move |_, status| style::accent_button(p, status))
+                            .on_press(Message::PlayTrack(*first_idx)),
+                    );
+                }
+
+                let mut list = Column::new().spacing(4);
+                for (idx, t) in matching {
+                    let active = self.current_index == Some(idx);
+                    let row_ui = button(
+                        row![
+                            text(&t.title)
+                                .size(13)
+                                .color(if active { p.accent } else { p.text_primary })
+                                .width(Length::FillPortion(2)),
+                            text(&t.artist)
+                                .size(12)
+                                .color(p.text_secondary)
+                                .width(Length::FillPortion(2)),
+                            text(format_duration_ms(t.duration_ms))
+                                .size(11)
+                                .color(p.text_tertiary),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(move |_, status| style::row_button(p, active, status))
+                    .on_press(Message::PlayTrack(idx));
+                    list = list.push(row_ui);
+                }
+
+                return column![
+                    header,
+                    scrollable(list)
+                        .height(Length::Fill)
+                        .style(move |_, status| style::quiet_scrollable(p, status)),
+                ]
+                .spacing(14)
+                .into();
+            }
+        }
+
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for t in &self.tracks {
-            let key = if by_artist {
-                t.artist.clone()
+            if by_artist {
+                for artist in track_artists_list(t) {
+                    *counts.entry(artist).or_insert(0) += 1;
+                }
             } else {
-                t.genre.clone().unwrap_or_else(|| "Untagged".to_string())
-            };
-            *counts.entry(key).or_insert(0) += 1;
+                let key = t.genre.clone().unwrap_or_else(|| "Untagged".to_string());
+                *counts.entry(key).or_insert(0) += 1;
+            }
         }
         let heading = if by_artist { "Artists" } else { "Genres" };
         let radius = if by_artist { style::RADIUS_PILL } else { 8.0 };
@@ -4008,23 +4386,24 @@ impl RustuneApp {
                 } else {
                     format!("{count} songs")
                 };
-                r = r.push(
-                    container(
-                        column![
-                            container(text(monogram(name)).size(24).color(Color::WHITE))
-                                .width(Length::Fixed(104.0))
-                                .height(Length::Fixed(104.0))
-                                .align_x(Horizontal::Center)
-                                .align_y(Vertical::Center)
-                                .style(move |_| style::cover_tile(tint, radius)),
-                            text(name.clone()).size(13).color(p.text_primary),
-                            text(count_str).size(11).color(p.text_secondary),
-                        ]
-                        .spacing(6),
-                    )
-                    .padding(10)
-                    .width(Length::Fill),
-                );
+                let card_btn = button(
+                    column![
+                        container(text(monogram(name)).size(24).color(Color::WHITE))
+                            .width(Length::Fixed(104.0))
+                            .height(Length::Fixed(104.0))
+                            .align_x(Horizontal::Center)
+                            .align_y(Vertical::Center)
+                            .style(move |_| style::cover_tile(tint, radius)),
+                        text(name.clone()).size(13).color(p.text_primary),
+                        text(count_str).size(11).color(p.text_secondary),
+                    ]
+                    .spacing(6),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(move |_, status| style::row_button(p, false, status))
+                .on_press(Message::SelectGroup(Some((by_artist, name.clone()))));
+                r = r.push(card_btn);
             }
             for _ in chunk.len()..4 {
                 r = r.push(Space::new().width(Length::Fill));
@@ -4039,6 +4418,153 @@ impl RustuneApp {
                 .style(move |_, status| style::quiet_scrollable(p, status)),
         ]
         .spacing(14)
+        .into()
+    }
+
+    fn view_tag_editor(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let selected_count = self.selected_tag_track_ids.len();
+
+        let tag_controls = column![
+            row![
+                text("Bulk Tag Editor").size(22).color(p.text_primary),
+                Space::new().width(Length::Fill),
+                text(format!("{selected_count} selected"))
+                    .size(12)
+                    .color(p.text_secondary),
+                button(text("Select All").size(11))
+                    .padding([6, 12])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::SelectAllTagTracks),
+                button(text("Clear").size(11).color(p.text_secondary))
+                    .padding([6, 12])
+                    .style(move |_, status| style::icon_button(p, false, status))
+                    .on_press(Message::ClearTagTrackSelection),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text_input("Artist (splits collaborations)", &self.bulk_artist_input)
+                    .on_input(Message::BulkArtistChanged)
+                    .padding([8, 12])
+                    .size(12)
+                    .style(move |_, status| style::text_field(p, status))
+                    .width(Length::Fill),
+                text_input("Album", &self.bulk_album_input)
+                    .on_input(Message::BulkAlbumChanged)
+                    .padding([8, 12])
+                    .size(12)
+                    .style(move |_, status| style::text_field(p, status))
+                    .width(Length::Fill),
+                text_input("Genre", &self.bulk_genre_input)
+                    .on_input(Message::BulkGenreChanged)
+                    .padding([8, 12])
+                    .size(12)
+                    .style(move |_, status| style::text_field(p, status))
+                    .width(Length::Fill),
+                button(text("Apply Tags").size(12))
+                    .padding([8, 16])
+                    .style(move |_, status| style::accent_button(p, status))
+                    .on_press(Message::ApplyBulkTags),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        let mut track_list = Column::new().spacing(4);
+        for track in self.tracks.iter().take(150) {
+            let is_selected = self.selected_tag_track_ids.contains(&track.id);
+            let check = if is_selected { "[x]" } else { "[ ]" };
+            let genre_label = track.genre.as_deref().unwrap_or("-");
+            track_list = track_list.push(
+                button(
+                    row![
+                        text(check).size(12).color(if is_selected {
+                            p.accent
+                        } else {
+                            p.text_tertiary
+                        }),
+                        text(&track.title)
+                            .size(12)
+                            .color(p.text_primary)
+                            .width(Length::FillPortion(2)),
+                        text(&track.artist)
+                            .size(12)
+                            .color(p.text_secondary)
+                            .width(Length::FillPortion(2)),
+                        text(genre_label)
+                            .size(11)
+                            .color(p.text_tertiary)
+                            .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(move |_, status| style::row_button(p, is_selected, status))
+                .on_press(Message::ToggleTagSelectTrack(track.id.clone())),
+            );
+        }
+
+        let portability = column![
+            text("Portable Playlists (.m3u8) & Backups (.musicbak)")
+                .size(15)
+                .color(p.text_primary),
+            row![
+                text_input("Path to .m3u8 playlist file...", &self.m3u8_path_input)
+                    .on_input(Message::M3u8PathChanged)
+                    .padding([8, 12])
+                    .size(12)
+                    .style(move |_, status| style::text_field(p, status))
+                    .width(Length::Fill),
+                button(text("Export M3U8").size(11))
+                    .padding([8, 12])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::ExportSelectedPlaylistM3u8),
+                button(text("Import M3U8").size(11))
+                    .padding([8, 12])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::ImportM3u8IntoPlaylist),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text_input(
+                    "Path to .musicbak backup bundle...",
+                    &self.backup_path_input
+                )
+                .on_input(Message::BackupPathChanged)
+                .padding([8, 12])
+                .size(12)
+                .style(move |_, status| style::text_field(p, status))
+                .width(Length::Fill),
+                button(text("Export Backup").size(11))
+                    .padding([8, 12])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::ExportMusicbakBackup),
+                button(text("Restore Backup").size(11))
+                    .padding([8, 12])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::RestoreMusicbakBackup),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        column![
+            tag_controls,
+            scrollable(track_list)
+                .height(Length::Fill)
+                .style(move |_, status| style::quiet_scrollable(p, status)),
+            rule::horizontal(1).style(move |_| style::hairline_rule(p)),
+            portability,
+        ]
+        .spacing(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
     }
 

@@ -2,8 +2,18 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustune_core::normalizer::split_artists;
 use rustune_core::{PlayEvent, Track};
 use rustune_stats::{smart_shuffle, SmartShuffleConfig};
+
+/// Returns normalized collaborator names for `track`, falling back to `split_artists`.
+pub fn track_artists_list(track: &Track) -> Vec<String> {
+    if track.artists.is_empty() {
+        split_artists(&track.artist)
+    } else {
+        track.artists.clone()
+    }
+}
 
 /// Extracts up to two alphanumeric initials for cover-art monograms.
 pub fn monogram(title: &str) -> String {
