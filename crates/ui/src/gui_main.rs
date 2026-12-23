@@ -10,7 +10,13 @@ use rustune_ui::gui::RustuneApp;
 use rustune_ui::window_icon;
 
 fn main() -> iced::Result {
-    iced::application(RustuneApp::boot, RustuneApp::update, RustuneApp::view)
+    let uninstall_mode = std::env::args().any(|arg| arg == "--uninstall");
+    let boot_fn = if uninstall_mode {
+        RustuneApp::boot_uninstall
+    } else {
+        RustuneApp::boot
+    };
+    iced::application(boot_fn, RustuneApp::update, RustuneApp::view)
         .title(RustuneApp::title)
         .theme(RustuneApp::theme)
         .subscription(RustuneApp::subscription)

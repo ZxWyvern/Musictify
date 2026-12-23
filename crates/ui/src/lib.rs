@@ -13,10 +13,9 @@ pub mod icons;
 pub mod import_progress;
 #[cfg(feature = "gui")]
 pub mod importer;
+pub mod installer;
 pub mod lyrics;
-#[cfg(feature = "gui")]
 pub mod paths;
-#[cfg(feature = "gui")]
 pub mod settings;
 #[cfg(feature = "gui")]
 pub mod style;

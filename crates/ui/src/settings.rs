@@ -28,6 +28,10 @@ pub struct AppSettings {
     pub offline_strict: bool,
     /// Whether the personal archiving notice was accepted.
     pub consent_accepted: bool,
+    /// Whether the first-run install wizard has been completed or skipped.
+    pub setup_completed: bool,
+    /// Preferred user-scoped installation directory.
+    pub install_dir: String,
 }
 
 impl Default for AppSettings {
@@ -37,6 +41,8 @@ impl Default for AppSettings {
             download_dir: DEFAULT_DOWNLOAD_DIR.to_string(),
             offline_strict: true,
             consent_accepted: false,
+            setup_completed: false,
+            install_dir: String::new(),
         }
     }
 }
@@ -158,6 +164,8 @@ mod tests {
             download_dir: "C:/Music/Imports".to_string(),
             offline_strict: false,
             consent_accepted: true,
+            setup_completed: true,
+            install_dir: "C:/Users/Test/AppData/Local/Programs/Rustune".to_string(),
         };
         save(&path, &settings).expect("save settings");
         assert_eq!(load(&path), settings);

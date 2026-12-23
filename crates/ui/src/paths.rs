@@ -17,9 +17,12 @@ use std::path::{Path, PathBuf};
 
 use rustune_library::LibraryDb;
 
-use crate::hot_reload::DEFAULT_THEME_FILE;
-use crate::importer::LOCAL_BIN_DIR;
 use crate::settings::{self, DEFAULT_DOWNLOAD_DIR, DEFAULT_SETTINGS_FILE};
+
+/// Default theme hot-reload filename.
+const DEFAULT_THEME_FILE: &str = "rustune_theme.json";
+/// Default local sidecar binary folder.
+const LOCAL_BIN_DIR: &str = "rustune_bin";
 
 /// Default SQLite database filename.
 pub const DEFAULT_DB_FILE: &str = "rustune_library.db";

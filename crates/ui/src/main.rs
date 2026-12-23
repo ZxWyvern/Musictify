@@ -20,8 +20,8 @@ use rustune_stats::{
 };
 use rustune_sync::EXPERIMENTAL_COOKIE_AUTH_WARNING;
 use rustune_ui::{
-    contrast_ratio, needs_dark_scrim, updater, GLASS_BG, GLASS_BORDER, MIN_CONTRAST_RATIO,
-    PERFORMANCE_FPS_THRESHOLD, PERFORMANCE_WINDOW_SECS,
+    contrast_ratio, installer, needs_dark_scrim, paths, updater, GLASS_BG, GLASS_BORDER,
+    MIN_CONTRAST_RATIO, PERFORMANCE_FPS_THRESHOLD, PERFORMANCE_WINDOW_SECS,
 };
 
 #[derive(Debug, Parser)]
@@ -109,6 +109,13 @@ enum Commands {
     CheckUpdate {
         #[arg(long, default_value_t = false)]
         online: bool,
+    },
+    /// Uninstalls Rustune shortcuts, Windows registry entry, and installed binaries.
+    Uninstall {
+        #[arg(long, default_value_t = false)]
+        remove_data: bool,
+        #[arg(long, default_value_t = false)]
+        yes: bool,
     },
 }
 
@@ -434,7 +441,36 @@ fn main() -> Result<()> {
         Commands::Backup { db, out } => cmd_backup(&db, &out),
         Commands::Restore { bundle, db } => cmd_restore(&bundle, &db),
         Commands::CheckUpdate { online } => cmd_check_update(online),
+        Commands::Uninstall { remove_data, yes } => cmd_uninstall(remove_data, yes),
     }
+}
+
+fn cmd_uninstall(remove_data: bool, yes: bool) -> Result<()> {
+    let install_dir = installer::default_user_install_dir();
+    let data_dir = paths::default_data_dir();
+    if !yes {
+        println!(
+            "About to uninstall Rustune from {} (user data in {} will be {}).",
+            install_dir.display(),
+            data_dir.display(),
+            if remove_data { "REMOVED" } else { "kept" }
+        );
+        println!("Re-run with --yes to confirm.");
+        return Ok(());
+    }
+
+    let report = installer::uninstall_rustune(&installer::UninstallOptions {
+        install_dir,
+        data_dir,
+        remove_user_data: remove_data,
+    })
+    .map_err(|err| anyhow::anyhow!(err))?;
+
+    println!(
+        "Rustune uninstalled (shortcuts removed: {}, user data removed: {}, cleanup scheduled: {}).",
+        report.removed_shortcuts, report.removed_user_data, report.scheduled_self_cleanup
+    );
+    Ok(())
 }
 
 fn cmd_check_update(online: bool) -> Result<()> {
