@@ -9,6 +9,7 @@ lofty.workspace = true
 rustune-core.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

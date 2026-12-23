@@ -17,4 +17,7 @@ pub enum LibraryError {
 
     #[error("invalid path: {0}")]
     InvalidPath(String),
+
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
 }
