@@ -28,11 +28,8 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build CLI binary (rustune)
-        run: cargo build --release -p rustune-ui --bin rustune
-
-      - name: Build GUI binary (rustune-gui)
-        run: cargo build --release -p rustune-ui --features "gui,hardware-audio" --bin rustune-gui
+      - name: Build CLI and GUI binaries (rustune, rustune-gui)
+        run: cargo build --release -p rustune-ui --features "gui,hardware-audio" --bins
 
       - name: Package Windows portable archive and checksum
         shell: pwsh
