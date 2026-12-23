@@ -3,6 +3,14 @@
 
 #[cfg(feature = "gui")]
 pub mod gui;
+#[cfg(feature = "gui")]
+pub mod hot_reload;
+#[cfg(feature = "gui")]
+pub mod icons;
+#[cfg(feature = "gui")]
+pub mod importer;
+#[cfg(feature = "gui")]
+pub mod style;
 pub mod theme;
 
 pub use theme::{

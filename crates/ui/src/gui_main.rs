@@ -6,6 +6,12 @@ fn main() -> iced::Result {
     iced::application(RustuneApp::new, RustuneApp::update, RustuneApp::view)
         .title(RustuneApp::title)
         .theme(RustuneApp::theme)
-        .window_size((1200.0, 760.0))
+        .subscription(RustuneApp::subscription)
+        .window(iced::window::Settings {
+            decorations: false,
+            size: iced::Size::new(1200.0, 760.0),
+            min_size: Some(iced::Size::new(860.0, 560.0)),
+            ..Default::default()
+        })
         .run()
 }

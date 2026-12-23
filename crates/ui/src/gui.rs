@@ -1,25 +1,36 @@
-//! Native Iced 0.14 desktop GUI shell for Rustune (PRD §3.3 & §5).
+//! Native Iced 0.14 desktop GUI shell for Rustune.
 //!
-//! Three-panel Spotify-style layout with translucent glassmorphism surfaces
-//! (`rgba(18, 18, 24, 0.65)` and `1px solid rgba(255, 255, 255, 0.10)`), ambient
-//! tint per track, Performance Mode toggle, Offline Strict Mode guard, and
-//! direct integration with the workspace crates.
+//! Four-region layout matching the Spotify desktop reference:
+//! - Top global bar (logo, Home button, pill search bar, quick toggles)
+//! - Left "Your Library" panel with filter chips and cover tiles
+//! - Center main stage with subtle top ambient wash, quick-pick tiles,
+//!   featured track card, and horizontal shelf
+//! - Right "Queue" panel (toggleable)
+//! - Flush bottom player bar with icon transport and slim seek/volume bars
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, row, scrollable, slider, text, text_input, Column, Row,
+    button, column, container, mouse_area, row, rule, scrollable, slider, text, text_input, Column,
+    Row, Space,
 };
-use iced::{Background, Border, Color, Element, Length, Task, Theme};
+use iced::{
+    event, mouse, window, Alignment, Color, Element, Length, Padding, Subscription, Task, Theme,
+};
 use rustune_audio::{PlaybackCommand, PlaybackState, PlaybackThread};
 use rustune_core::{PlayEvent, Playlist, PlaylistSource, RepeatMode, Track};
 use rustune_downloader::{sanitize_filename, validate_youtube_url};
 use rustune_library::{scan_directory, LibraryDb};
 use rustune_stats::{compute_summary, is_valid_scrobble, smart_shuffle, SmartShuffleConfig};
 
-use crate::theme::{needs_dark_scrim, parse_hex_rgb};
+use crate::hot_reload::{Palette, ReloadOutcome, ThemeWatcher, DEFAULT_THEME_FILE};
+use crate::icons;
+use crate::importer::{self, ImportReport, SidecarReport, DEFAULT_DOWNLOAD_DIR};
+use crate::style;
+use crate::theme::parse_hex_rgb;
 
 /// Active main-stage view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,13 +44,35 @@ pub enum View {
     Formats,
 }
 
+/// Filter chip shared by the Home stage and Your Library sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryFilter {
+    All,
+    Playlists,
+    Artists,
+    Genres,
+}
+
 /// Messages processed by [`RustuneApp::update`].
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(View),
+    SetFilter(LibraryFilter),
+    DragWindow,
+    MinimizeWindow,
+    ToggleMaximizeWindow,
+    CloseWindow,
     ToggleOfflineStrict,
     TogglePerformanceMode,
+    ToggleHotReload,
+    HotReloadTick,
+    PlaybackTick,
     ToggleQueue,
+    QueueDragStart(usize),
+    QueueDragEnter(usize),
+    QueueDrop,
+    QueueRemove(usize),
+    ToggleMute,
     AcceptConsent,
     PlayTrack(usize),
     TogglePlayPause,
@@ -54,8 +87,26 @@ pub enum Message {
     RunScan,
     UrlInputChanged(String),
     ValidateUrl,
+    ImportPlaylistNameChanged(String),
+    ImportDirChanged(String),
+    RefreshYtDlp,
+    InstallOrUpdateYtDlp,
+    SidecarFinished(Result<SidecarReport, String>),
+    StartImport,
+    ImportFinished(Result<ImportReport, String>),
     PlaylistNameChanged(String),
     CreatePlaylist,
+    OpenPlaylist(String),
+    ClosePlaylist,
+    PlayPlaylist(String),
+    PlayTrackFromPlaylist(String, usize),
+    RequestDelete(String),
+    CancelDelete,
+    RenameInputChanged(String),
+    RenamePlaylist(String),
+    DeletePlaylist(String),
+    RemoveFromPlaylist(String, String),
+    DeleteTrack(String),
     AddCurrentToPlaylist(String),
 }
 
@@ -63,23 +114,40 @@ pub enum Message {
 pub struct RustuneApp {
     db: LibraryDb,
     player: PlaybackThread,
+    palette: Palette,
+    theme_watcher: ThemeWatcher,
+    hot_reload_enabled: bool,
     active_started_at_ms: Option<i64>,
     tracks: Vec<Track>,
     search_results: Vec<Track>,
     playlists: Vec<Playlist>,
+    selected_playlist_id: Option<String>,
+    rename_input: String,
+    pending_delete: Option<String>,
     current_index: Option<usize>,
     view: View,
+    filter: LibraryFilter,
     show_queue: bool,
+    dragging_queue_idx: Option<usize>,
+    drag_hover_queue_idx: Option<usize>,
     offline_strict: bool,
     performance_mode: bool,
     consent_accepted: bool,
     repeat_mode: RepeatMode,
     seek_secs: f32,
     volume: f32,
+    prev_volume: f32,
     search_query: String,
     scan_root: String,
     playlist_name_input: String,
     url_input: String,
+    import_playlist_name: String,
+    import_output_dir: String,
+    yt_dlp_path: Option<PathBuf>,
+    yt_dlp_version: Option<String>,
+    is_updating_yt_dlp: bool,
+    is_importing: bool,
+    import_log: Vec<String>,
     status_message: String,
     url_validation_status: Option<(bool, String)>,
 }
@@ -96,58 +164,89 @@ impl RustuneApp {
     pub fn new() -> Self {
         let (db, storage_label) = match LibraryDb::open(std::path::Path::new("rustune_library.db"))
         {
-            Ok(db) => (db, "rustune_library.db"),
+            Ok(db) => (db, "local library"),
             Err(_) => (
                 LibraryDb::open_in_memory().expect("in-memory SQLite library should initialize"),
-                "in-memory",
+                "temporary memory",
             ),
         };
 
-        let existing = db.list_tracks(0, 500).unwrap_or_default();
-        let tracks = if existing.is_empty() {
-            let samples = demo_tracks();
-            for track in &samples {
-                let _ = db.upsert_track(track);
-            }
-            db.list_tracks(0, 500).unwrap_or(samples)
-        } else {
-            existing
-        };
+        let tracks: Vec<Track> = db
+            .list_tracks(0, 500)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !t.id.starts_with("demo-"))
+            .collect();
         let playlists = db.list_playlists().unwrap_or_default();
         let current_index = if tracks.is_empty() { None } else { Some(0) };
 
         let player = PlaybackThread::spawn().expect("audio worker thread should spawn");
         let _ = player.send(PlaybackCommand::SetVolume(0.75));
 
+        let mut theme_watcher = ThemeWatcher::new(DEFAULT_THEME_FILE);
+        let (palette, status_message) = match theme_watcher.poll() {
+            ReloadOutcome::Updated(loaded) => (
+                *loaded,
+                format!("Loaded theme from {DEFAULT_THEME_FILE} ({storage_label})."),
+            ),
+            ReloadOutcome::Error(err) => (Palette::default(), format!("{err} ({storage_label}).")),
+            ReloadOutcome::Unchanged => (
+                Palette::default(),
+                format!("Ready ({storage_label}). Offline strict is on."),
+            ),
+        };
+
+        let yt_dlp_path = importer::find_yt_dlp();
+        let yt_dlp_version = yt_dlp_path
+            .as_deref()
+            .and_then(importer::get_yt_dlp_version);
+
         Self {
             db,
             player,
+            palette,
+            theme_watcher,
+            hot_reload_enabled: false,
             active_started_at_ms: None,
             search_results: tracks.clone(),
             playlists,
+            selected_playlist_id: None,
+            rename_input: String::new(),
+            pending_delete: None,
             tracks,
             current_index,
             view: View::Home,
+            filter: LibraryFilter::All,
             show_queue: true,
+            dragging_queue_idx: None,
+            drag_hover_queue_idx: None,
             offline_strict: true,
             performance_mode: false,
             consent_accepted: false,
             repeat_mode: RepeatMode::Off,
             seek_secs: 0.0,
             volume: 0.75,
+            prev_volume: 0.75,
             search_query: String::new(),
             scan_root: String::new(),
             playlist_name_input: String::new(),
             url_input: String::new(),
-            status_message: format!("Ready (Offline Strict enabled · storage: {storage_label})"),
+            import_playlist_name: String::new(),
+            import_output_dir: DEFAULT_DOWNLOAD_DIR.to_string(),
+            yt_dlp_path,
+            yt_dlp_version,
+            is_updating_yt_dlp: false,
+            is_importing: false,
+            import_log: Vec::new(),
+            status_message,
             url_validation_status: None,
         }
     }
 
     pub fn title(&self) -> String {
         match self.current_track() {
-            Some(t) => format!("Rustune — {} ({})", t.title, t.artist),
-            None => "Rustune — Offline-First Music Player".to_string(),
+            Some(t) => format!("Rustune: {} by {}", t.title, t.artist),
+            None => "Rustune".to_string(),
         }
     }
 
@@ -155,19 +254,44 @@ impl RustuneApp {
         Theme::Dark
     }
 
+    /// Polls live playback progress (250ms) and optionally `rustune_theme.json` (500ms).
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = Vec::new();
+        if self.hot_reload_enabled {
+            subs.push(
+                iced::time::every(Duration::from_millis(500)).map(|_| Message::HotReloadTick),
+            );
+        }
+        if self.player.state() == PlaybackState::Playing {
+            subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Message::PlaybackTick));
+        }
+        if self.dragging_queue_idx.is_some() {
+            subs.push(event::listen_with(|ev, _, _| match ev {
+                event::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::QueueDrop)
+                }
+                _ => None,
+            }));
+        }
+        Subscription::batch(subs)
+    }
+
     fn current_track(&self) -> Option<&Track> {
         self.current_index.and_then(|i| self.tracks.get(i))
     }
 
-    fn ambient_hex(&self) -> &'static str {
-        const PALETTE: &[&str] = &["#6D28D9", "#0284C7", "#059669", "#D97706", "#BE123C"];
-        let idx = self.current_index.unwrap_or(0) % PALETTE.len();
-        PALETTE[idx]
+    fn sleeve_color(&self, idx: usize) -> Color {
+        let len = self.palette.sleeve_palette.len();
+        if len == 0 {
+            return Color::from_rgb8(36, 56, 80);
+        }
+        let hex = &self.palette.sleeve_palette[idx % len];
+        let (r, g, b) = parse_hex_rgb(hex).unwrap_or((36, 56, 80));
+        Color::from_rgb8(r, g, b)
     }
 
     fn ambient_color(&self) -> Color {
-        let (r, g, b) = parse_hex_rgb(self.ambient_hex()).unwrap_or((109, 40, 217));
-        Color::from_rgb8(r, g, b)
+        self.sleeve_color(self.current_index.unwrap_or(0))
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -178,28 +302,137 @@ impl RustuneApp {
                     self.refresh_search();
                 }
             }
+            Message::SetFilter(filter) => {
+                self.filter = filter;
+            }
+            Message::DragWindow => {
+                return window::oldest().and_then(window::drag);
+            }
+            Message::MinimizeWindow => {
+                return window::oldest().and_then(|id| window::minimize(id, true));
+            }
+            Message::ToggleMaximizeWindow => {
+                return window::oldest().and_then(window::toggle_maximize);
+            }
+            Message::CloseWindow => {
+                return window::oldest().and_then(window::close);
+            }
             Message::ToggleOfflineStrict => {
                 self.offline_strict = !self.offline_strict;
                 self.status_message = if self.offline_strict {
-                    "Offline Strict enabled: all outbound network calls blocked.".to_string()
+                    "Offline strict enabled. Outbound network requests are blocked.".to_string()
                 } else {
-                    "Offline Strict disabled: URL validation ready.".to_string()
+                    "Offline strict disabled. Link validation is available.".to_string()
                 };
             }
             Message::TogglePerformanceMode => {
                 self.performance_mode = !self.performance_mode;
                 self.status_message = if self.performance_mode {
-                    "Performance Mode enabled: solid low-overhead surfaces active.".to_string()
+                    "Reduced blur enabled for lower GPU usage.".to_string()
                 } else {
-                    "Glassmorphism Mode enabled.".to_string()
+                    "Ambient gradients enabled.".to_string()
                 };
+            }
+            Message::ToggleHotReload => {
+                self.hot_reload_enabled = !self.hot_reload_enabled;
+                if self.hot_reload_enabled {
+                    match self.theme_watcher.ensure_template_file() {
+                        Ok(created) => {
+                            if let ReloadOutcome::Updated(next) = self.theme_watcher.poll() {
+                                self.palette = *next;
+                            }
+                            self.status_message = if created {
+                                format!(
+                                    "Hot reload on. Created {DEFAULT_THEME_FILE}; save to preview live."
+                                )
+                            } else {
+                                format!("Hot reload on. Watching {DEFAULT_THEME_FILE}.")
+                            };
+                        }
+                        Err(err) => {
+                            self.hot_reload_enabled = false;
+                            self.status_message = err;
+                        }
+                    }
+                } else {
+                    self.status_message = "Hot reload off.".to_string();
+                }
+            }
+            Message::HotReloadTick => match self.theme_watcher.poll() {
+                ReloadOutcome::Updated(next) => {
+                    self.palette = *next;
+                    self.status_message = format!("Theme reloaded from {DEFAULT_THEME_FILE}.");
+                }
+                ReloadOutcome::Error(err) => {
+                    self.status_message = err;
+                }
+                ReloadOutcome::Unchanged => {}
+            },
+            Message::PlaybackTick => {
+                let snap = self.player.snapshot();
+                self.seek_secs = snap.position_ms as f32 / 1000.0;
+                if snap.finished {
+                    self.record_active_play_event(true);
+                    self.advance_track(true);
+                }
             }
             Message::ToggleQueue => {
                 self.show_queue = !self.show_queue;
             }
+            Message::QueueDragStart(idx) => {
+                if idx < self.tracks.len() && self.current_index != Some(idx) {
+                    self.dragging_queue_idx = Some(idx);
+                    self.drag_hover_queue_idx = Some(idx);
+                }
+            }
+            Message::QueueDragEnter(idx) => {
+                if self.dragging_queue_idx.is_some() && idx < self.tracks.len() {
+                    self.drag_hover_queue_idx = Some(idx);
+                }
+            }
+            Message::QueueDrop => {
+                if let (Some(from), Some(to)) = (
+                    self.dragging_queue_idx.take(),
+                    self.drag_hover_queue_idx.take(),
+                ) {
+                    if from != to && from < self.tracks.len() && to < self.tracks.len() {
+                        let moved = self.tracks.remove(from);
+                        self.tracks.insert(to, moved);
+                        self.current_index = self.remap_index_after_move(from, to);
+                        self.status_message = "Reordered queue.".to_string();
+                    }
+                } else {
+                    self.dragging_queue_idx = None;
+                    self.drag_hover_queue_idx = None;
+                }
+            }
+            Message::QueueRemove(idx) => {
+                if idx < self.tracks.len() && self.current_index != Some(idx) {
+                    self.tracks.remove(idx);
+                    if let Some(cur) = self.current_index {
+                        if idx < cur {
+                            self.current_index = Some(cur - 1);
+                        }
+                    }
+                    self.status_message = "Removed track from queue.".to_string();
+                }
+            }
+            Message::ToggleMute => {
+                if self.volume > 0.001 {
+                    self.prev_volume = self.volume;
+                    self.volume = 0.0;
+                } else {
+                    self.volume = if self.prev_volume > 0.001 {
+                        self.prev_volume
+                    } else {
+                        0.75
+                    };
+                }
+                let _ = self.player.send(PlaybackCommand::SetVolume(self.volume));
+            }
             Message::AcceptConsent => {
                 self.consent_accepted = true;
-                self.status_message = "Downloader disclaimer accepted.".to_string();
+                self.status_message = "Personal archiving notice accepted.".to_string();
             }
             Message::PlayTrack(index) => {
                 self.record_active_play_event(false);
@@ -208,14 +441,14 @@ impl RustuneApp {
                     self.seek_secs = 0.0;
                     self.active_started_at_ms = Some(now_epoch_ms());
                     let _ = self.player.play_file(&track.file_path);
-                    self.status_message =
-                        format!("Now playing: {} — {}", track.title, track.artist);
+                    self.status_message = format!("Playing {} by {}", track.title, track.artist);
                 }
             }
             Message::TogglePlayPause => {
                 let state = self.player.state();
                 if state == PlaybackState::Playing {
                     let _ = self.player.send(PlaybackCommand::Pause);
+                    self.status_message = "Paused.".to_string();
                 } else if let Some(track) = self.current_track().cloned() {
                     if state == PlaybackState::Stopped {
                         self.active_started_at_ms = Some(now_epoch_ms());
@@ -223,25 +456,13 @@ impl RustuneApp {
                     } else {
                         let _ = self.player.send(PlaybackCommand::Resume);
                     }
+                    self.status_message = format!("Playing {} by {}", track.title, track.artist);
                 }
             }
             Message::NextTrack => {
                 let snap = self.player.snapshot();
                 self.record_active_play_event(snap.finished);
-                if !self.tracks.is_empty() {
-                    let next = match (self.current_index, self.repeat_mode) {
-                        (Some(i), RepeatMode::One) => i,
-                        (Some(i), RepeatMode::All) => (i + 1) % self.tracks.len(),
-                        (Some(i), RepeatMode::Off) => (i + 1).min(self.tracks.len() - 1),
-                        (None, _) => 0,
-                    };
-                    self.current_index = Some(next);
-                    self.seek_secs = 0.0;
-                    if let Some(track) = self.tracks.get(next) {
-                        self.active_started_at_ms = Some(now_epoch_ms());
-                        let _ = self.player.play_file(&track.file_path);
-                    }
-                }
+                self.advance_track(false);
             }
             Message::PreviousTrack => {
                 self.record_active_play_event(false);
@@ -255,6 +476,8 @@ impl RustuneApp {
                     if let Some(track) = self.tracks.get(prev) {
                         self.active_started_at_ms = Some(now_epoch_ms());
                         let _ = self.player.play_file(&track.file_path);
+                        self.status_message =
+                            format!("Playing {} by {}", track.title, track.artist);
                     }
                 }
             }
@@ -283,7 +506,8 @@ impl RustuneApp {
                     Some(0)
                 };
                 self.seek_secs = 0.0;
-                self.status_message = "Smart Shuffle applied (artist separation = 3).".to_string();
+                self.status_message =
+                    "Queue shuffled (minimum 3 tracks between same artist).".to_string();
             }
             Message::SeekChanged(secs) => {
                 self.seek_secs = secs;
@@ -293,10 +517,16 @@ impl RustuneApp {
             }
             Message::VolumeChanged(vol) => {
                 self.volume = vol;
+                if vol > 0.001 {
+                    self.prev_volume = vol;
+                }
                 let _ = self.player.send(PlaybackCommand::SetVolume(vol));
             }
             Message::SearchQueryChanged(query) => {
                 self.search_query = query;
+                if self.view != View::Search && !self.search_query.is_empty() {
+                    self.view = View::Search;
+                }
                 self.refresh_search();
             }
             Message::ScanRootChanged(path) => {
@@ -305,19 +535,20 @@ impl RustuneApp {
             Message::RunScan => {
                 let path = PathBuf::from(self.scan_root.trim());
                 if self.scan_root.trim().is_empty() {
-                    self.status_message = "Enter a local folder path to scan.".to_string();
+                    self.status_message =
+                        "Enter a folder path to scan for audio files.".to_string();
                 } else {
                     match scan_directory(&self.db, &path) {
                         Ok(summary) => {
                             self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
                             self.refresh_search();
                             self.status_message = format!(
-                                "Scanned {} files: {} indexed, {} skipped.",
+                                "Scanned {} files: {} added, {} skipped.",
                                 summary.discovered, summary.indexed, summary.skipped
                             );
                         }
                         Err(err) => {
-                            self.status_message = format!("Scan failed: {err}");
+                            self.status_message = format!("Could not scan folder: {err}");
                         }
                     }
                 }
@@ -329,21 +560,27 @@ impl RustuneApp {
                 if self.offline_strict {
                     self.url_validation_status = Some((
                         false,
-                        "Blocked: Offline Strict Mode is enabled.".to_string(),
+                        "Blocked while offline strict is enabled. Toggle it in the top bar."
+                            .to_string(),
                     ));
                 } else if !self.consent_accepted {
                     self.url_validation_status = Some((
                         false,
-                        "Accept the first-use disclaimer before validating URLs.".to_string(),
+                        "Accept the personal archiving notice above first.".to_string(),
                     ));
                 } else {
                     match validate_youtube_url(self.url_input.trim()) {
                         Ok(url) => {
                             let safe = sanitize_filename(url.as_str());
+                            let kind = if importer::is_playlist_url(url.as_str()) {
+                                "playlist"
+                            } else {
+                                "track"
+                            };
                             self.url_validation_status = Some((
                                 true,
                                 format!(
-                                    "Valid HTTPS YouTube URL ({}) · safe key: {safe}",
+                                    "Valid {kind} link from {}. Safe key: {safe}",
                                     url.host_str().unwrap_or("youtube")
                                 ),
                             ));
@@ -351,6 +588,256 @@ impl RustuneApp {
                         Err(err) => {
                             self.url_validation_status = Some((false, format!("Rejected: {err}")));
                         }
+                    }
+                }
+            }
+            Message::ImportPlaylistNameChanged(name) => {
+                self.import_playlist_name = name;
+            }
+            Message::ImportDirChanged(dir) => {
+                self.import_output_dir = dir;
+            }
+            Message::RefreshYtDlp => {
+                self.yt_dlp_path = importer::find_yt_dlp();
+                self.yt_dlp_version = self
+                    .yt_dlp_path
+                    .as_deref()
+                    .and_then(importer::get_yt_dlp_version);
+                self.status_message = match (&self.yt_dlp_path, &self.yt_dlp_version) {
+                    (Some(p), Some(v)) => format!("Found yt-dlp {v} at {}.", p.display()),
+                    (Some(p), None) => format!("Found yt-dlp at {}.", p.display()),
+                    (None, _) => {
+                        "yt-dlp not found. Click Install yt-dlp to download it.".to_string()
+                    }
+                };
+            }
+            Message::InstallOrUpdateYtDlp => {
+                if self.is_updating_yt_dlp {
+                    return Task::none();
+                }
+                if self.offline_strict {
+                    self.url_validation_status = Some((
+                        false,
+                        "Turn off Offline strict in the top bar before installing or updating yt-dlp."
+                            .to_string(),
+                    ));
+                    return Task::none();
+                }
+                if !self.consent_accepted {
+                    self.url_validation_status = Some((
+                        false,
+                        "Accept the personal archiving notice first.".to_string(),
+                    ));
+                    return Task::none();
+                }
+                let offline_strict = self.offline_strict;
+                let consent_accepted = self.consent_accepted;
+                self.is_updating_yt_dlp = true;
+                let action = if self.yt_dlp_path.is_some() {
+                    "Updating yt-dlp (SHA-256 verified)..."
+                } else {
+                    "Downloading yt-dlp from official GitHub Releases (SHA-256 verified)..."
+                };
+                self.status_message = action.to_string();
+                self.url_validation_status = Some((true, action.to_string()));
+                return Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            importer::install_or_update_yt_dlp(offline_strict, consent_accepted)
+                        })
+                        .await;
+                        match res {
+                            Ok(inner) => inner,
+                            Err(e) => Err(format!("yt-dlp install task failed: {e}")),
+                        }
+                    },
+                    Message::SidecarFinished,
+                );
+            }
+            Message::SidecarFinished(result) => {
+                self.is_updating_yt_dlp = false;
+                match result {
+                    Ok(report) => {
+                        self.yt_dlp_path = Some(report.binary_path.clone());
+                        self.yt_dlp_version = report.version.clone();
+                        let verb = if report.was_update {
+                            "Updated"
+                        } else {
+                            "Installed"
+                        };
+                        let ver_txt = report
+                            .version
+                            .as_deref()
+                            .map(|v| format!(" ({v})"))
+                            .unwrap_or_default();
+                        let msg = format!(
+                            "{verb} verified yt-dlp{ver_txt} at {}.",
+                            report.binary_path.display()
+                        );
+                        self.import_log.insert(0, msg.clone());
+                        self.url_validation_status = Some((true, msg.clone()));
+                        self.status_message = msg;
+                    }
+                    Err(err) => {
+                        self.import_log.insert(0, err.clone());
+                        self.url_validation_status = Some((false, err.clone()));
+                        self.status_message = err;
+                    }
+                }
+            }
+            Message::StartImport => {
+                if self.is_importing || self.is_updating_yt_dlp {
+                    return Task::none();
+                }
+                if self.offline_strict {
+                    self.url_validation_status = Some((
+                        false,
+                        "Turn off Offline strict in the top bar before importing from YouTube."
+                            .to_string(),
+                    ));
+                    return Task::none();
+                }
+                if !self.consent_accepted {
+                    self.url_validation_status = Some((
+                        false,
+                        "Accept the personal archiving notice first.".to_string(),
+                    ));
+                    return Task::none();
+                }
+                let raw_url = self.url_input.trim().to_string();
+                if let Err(err) = validate_youtube_url(&raw_url) {
+                    self.url_validation_status = Some((false, format!("Rejected: {err}")));
+                    return Task::none();
+                }
+                let out_dir = PathBuf::from(if self.import_output_dir.trim().is_empty() {
+                    DEFAULT_DOWNLOAD_DIR
+                } else {
+                    self.import_output_dir.trim()
+                });
+                let pl_name = {
+                    let trimmed = self.import_playlist_name.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                };
+                let existing_bin = self.yt_dlp_path.clone().or_else(importer::find_yt_dlp);
+                let offline_strict = self.offline_strict;
+                let consent_accepted = self.consent_accepted;
+                self.is_importing = true;
+                self.status_message = if existing_bin.is_some() {
+                    "Downloading from YouTube in the background...".to_string()
+                } else {
+                    "Downloading yt-dlp first, then importing from YouTube...".to_string()
+                };
+                self.url_validation_status = Some((true, self.status_message.clone()));
+                return Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let binary = match existing_bin {
+                                Some(path) => path,
+                                None => {
+                                    importer::install_or_update_yt_dlp(
+                                        offline_strict,
+                                        consent_accepted,
+                                    )?
+                                    .binary_path
+                                }
+                            };
+                            importer::run_import(binary, raw_url, out_dir, pl_name)
+                        })
+                        .await;
+                        match res {
+                            Ok(inner) => inner,
+                            Err(e) => Err(format!("Import task failed: {e}")),
+                        }
+                    },
+                    Message::ImportFinished,
+                );
+            }
+            Message::ImportFinished(result) => {
+                self.is_importing = false;
+                match result {
+                    Ok(report) => {
+                        let before_ids: std::collections::HashSet<String> =
+                            self.tracks.iter().map(|t| t.id.clone()).collect();
+                        let scan_msg = match scan_directory(&self.db, &report.output_dir) {
+                            Ok(summary) => {
+                                let scanned = self.db.list_tracks(0, 500).unwrap_or_default();
+                                for mut track in scanned {
+                                    let p1 = PathBuf::from(&track.file_path);
+                                    let p2 = report.output_dir.join(&track.file_path);
+                                    if let Some(meta) = importer::take_info_json_for_audio(&p1)
+                                        .or_else(|| importer::take_info_json_for_audio(&p2))
+                                    {
+                                        if let Some(title) = meta.title {
+                                            track.title = title;
+                                        }
+                                        if let Some(artist) = meta.artist {
+                                            track.artists = vec![artist.clone()];
+                                            track.artist = artist;
+                                        }
+                                        if let Some(album) = meta.album {
+                                            track.album = Some(album);
+                                        }
+                                        if let Some(dur) = meta.duration_ms {
+                                            track.duration_ms = dur;
+                                        }
+                                        let _ = self.db.upsert_track(&track);
+                                    }
+                                }
+                                self.tracks = self.db.list_tracks(0, 500).unwrap_or_default();
+                                self.refresh_search();
+                                if let Some(name) = report.playlist_name.clone() {
+                                    let now_ms = now_epoch_ms();
+                                    let pl_id = format!("pl-yt-{now_ms}");
+                                    let pl = Playlist {
+                                        id: pl_id.clone(),
+                                        name: name.clone(),
+                                        description: None,
+                                        source: PlaylistSource::YouTubeMusic {
+                                            external_id: pl_id.clone(),
+                                        },
+                                        track_ids: Vec::new(),
+                                        created_at_ms: now_ms,
+                                        updated_at_ms: now_ms,
+                                    };
+                                    if self.db.create_playlist(&pl).is_ok() {
+                                        for track in &self.tracks {
+                                            if !before_ids.contains(&track.id) {
+                                                let _ = self
+                                                    .db
+                                                    .add_track_to_playlist(&pl_id, &track.id);
+                                            }
+                                        }
+                                        self.playlists =
+                                            self.db.list_playlists().unwrap_or_default();
+                                    }
+                                }
+                                format!(
+                                    "Indexed {} new track(s) from {}.",
+                                    summary.indexed,
+                                    report.output_dir.display()
+                                )
+                            }
+                            Err(e) => format!("Downloaded, but folder scan failed: {e}"),
+                        };
+                        let kind = if report.is_playlist {
+                            "Playlist"
+                        } else {
+                            "Track"
+                        };
+                        let line = format!("{kind} imported. {scan_msg}");
+                        self.import_log.insert(0, line.clone());
+                        self.url_validation_status = Some((true, line.clone()));
+                        self.status_message = line;
+                        self.url_input.clear();
+                    }
+                    Err(err) => {
+                        self.import_log.insert(0, err.clone());
+                        self.url_validation_status = Some((false, err.clone()));
+                        self.status_message = err;
                     }
                 }
             }
@@ -376,10 +863,10 @@ impl RustuneApp {
                         Ok(()) => {
                             self.playlist_name_input.clear();
                             self.playlists = self.db.list_playlists().unwrap_or_default();
-                            self.status_message = format!("Created playlist '{name}'.");
+                            self.status_message = format!("Created playlist \"{name}\".");
                         }
                         Err(err) => {
-                            self.status_message = format!("Failed to create playlist: {err}");
+                            self.status_message = format!("Could not create playlist: {err}");
                         }
                     }
                 }
@@ -389,18 +876,207 @@ impl RustuneApp {
                     match self.db.add_track_to_playlist(&playlist_id, &track.id) {
                         Ok(()) => {
                             self.playlists = self.db.list_playlists().unwrap_or_default();
-                            self.status_message = format!("Added '{}' to playlist.", track.title);
+                            self.status_message = format!("Added \"{}\" to playlist.", track.title);
                         }
                         Err(err) => {
-                            self.status_message = format!("Failed to add track: {err}");
+                            self.status_message = format!("Could not add track: {err}");
                         }
                     }
                 } else {
                     self.status_message = "Select a track first.".to_string();
                 }
             }
+            Message::OpenPlaylist(playlist_id) => {
+                self.rename_input = self
+                    .playlists
+                    .iter()
+                    .find(|pl| pl.id == playlist_id)
+                    .map(|pl| pl.name.clone())
+                    .unwrap_or_default();
+                self.pending_delete = None;
+                self.selected_playlist_id = Some(playlist_id);
+                self.view = View::Playlists;
+            }
+            Message::RequestDelete(key) => {
+                self.pending_delete = Some(key);
+            }
+            Message::CancelDelete => {
+                self.pending_delete = None;
+            }
+            Message::RenameInputChanged(value) => {
+                self.rename_input = value;
+            }
+            Message::RenamePlaylist(playlist_id) => {
+                match self.db.rename_playlist(&playlist_id, &self.rename_input) {
+                    Ok(()) => {
+                        self.playlists = self.db.list_playlists().unwrap_or_default();
+                        if let Some(pl) = self.playlists.iter().find(|pl| pl.id == playlist_id) {
+                            self.rename_input = pl.name.clone();
+                        }
+                        self.status_message = "Renamed playlist.".to_string();
+                    }
+                    Err(_) => {
+                        self.status_message = "Enter a playlist name first.".to_string();
+                    }
+                }
+            }
+            Message::DeletePlaylist(playlist_id) => {
+                self.pending_delete = None;
+                match self.db.delete_playlist(&playlist_id) {
+                    Ok(()) => {
+                        self.playlists = self.db.list_playlists().unwrap_or_default();
+                        if self.selected_playlist_id.as_deref() == Some(playlist_id.as_str()) {
+                            self.selected_playlist_id = None;
+                        }
+                        self.status_message =
+                            "Deleted playlist. Your tracks are still in the library.".to_string();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Could not delete playlist: {err}");
+                    }
+                }
+            }
+            Message::RemoveFromPlaylist(playlist_id, track_id) => {
+                match self.db.remove_track_from_playlist(&playlist_id, &track_id) {
+                    Ok(()) => {
+                        self.playlists = self.db.list_playlists().unwrap_or_default();
+                        self.status_message = "Removed track from playlist.".to_string();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Could not remove track: {err}");
+                    }
+                }
+            }
+            Message::DeleteTrack(track_id) => {
+                self.pending_delete = None;
+                match self.db.delete_track(&track_id) {
+                    Ok(()) => {
+                        if let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) {
+                            self.tracks.remove(pos);
+                            match self.current_index {
+                                Some(cur) if cur == pos => {
+                                    let _ = self.player.send(PlaybackCommand::Stop);
+                                    self.active_started_at_ms = None;
+                                    self.seek_secs = 0.0;
+                                    self.current_index = if self.tracks.is_empty() {
+                                        None
+                                    } else {
+                                        Some(pos.min(self.tracks.len() - 1))
+                                    };
+                                }
+                                Some(cur) if pos < cur => {
+                                    self.current_index = Some(cur - 1);
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.search_results.retain(|t| t.id != track_id);
+                        self.playlists = self.db.list_playlists().unwrap_or_default();
+                        self.status_message =
+                            "Deleted track from the library. The audio file stays on disk."
+                                .to_string();
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Could not delete track: {err}");
+                    }
+                }
+            }
+            Message::ClosePlaylist => {
+                self.selected_playlist_id = None;
+            }
+            Message::PlayPlaylist(playlist_id) => {
+                let pl_tracks = self.tracks_for_playlist(&playlist_id);
+                if pl_tracks.is_empty() {
+                    self.status_message = "This playlist has no tracks yet.".to_string();
+                } else {
+                    self.record_active_play_event(false);
+                    let first_title = pl_tracks[0].title.clone();
+                    let first_artist = pl_tracks[0].artist.clone();
+                    let first_path = pl_tracks[0].file_path.clone();
+                    self.tracks = pl_tracks;
+                    self.search_results = self.tracks.clone();
+                    self.current_index = Some(0);
+                    self.seek_secs = 0.0;
+                    self.active_started_at_ms = Some(now_epoch_ms());
+                    let _ = self.player.play_file(&first_path);
+                    self.status_message = format!("Playing {first_title} by {first_artist}");
+                }
+            }
+            Message::PlayTrackFromPlaylist(playlist_id, index) => {
+                let pl_tracks = self.tracks_for_playlist(&playlist_id);
+                if let Some(track) = pl_tracks.get(index) {
+                    self.record_active_play_event(false);
+                    let title = track.title.clone();
+                    let artist = track.artist.clone();
+                    let path = track.file_path.clone();
+                    self.tracks = pl_tracks;
+                    self.search_results = self.tracks.clone();
+                    self.current_index = Some(index);
+                    self.seek_secs = 0.0;
+                    self.active_started_at_ms = Some(now_epoch_ms());
+                    let _ = self.player.play_file(&path);
+                    self.status_message = format!("Playing {title} by {artist}");
+                }
+            }
         }
         Task::none()
+    }
+
+    fn remap_index_after_move(&self, from: usize, to: usize) -> Option<usize> {
+        self.current_index.map(|cur| {
+            if cur == from {
+                to
+            } else if from < cur && cur <= to {
+                cur - 1
+            } else if to <= cur && cur < from {
+                cur + 1
+            } else {
+                cur
+            }
+        })
+    }
+
+    fn advance_track(&mut self, from_end_of_track: bool) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        let next = match (self.current_index, self.repeat_mode) {
+            (Some(i), RepeatMode::One) => Some(i),
+            (Some(i), RepeatMode::All) => Some((i + 1) % self.tracks.len()),
+            (Some(i), RepeatMode::Off) => {
+                if i + 1 < self.tracks.len() {
+                    Some(i + 1)
+                } else if from_end_of_track {
+                    None
+                } else {
+                    Some(i)
+                }
+            }
+            (None, _) => Some(0),
+        };
+        if let Some(idx) = next {
+            self.current_index = Some(idx);
+            self.seek_secs = 0.0;
+            if let Some(track) = self.tracks.get(idx) {
+                self.active_started_at_ms = Some(now_epoch_ms());
+                let _ = self.player.play_file(&track.file_path);
+                self.status_message = format!("Playing {} by {}", track.title, track.artist);
+            }
+        } else {
+            self.seek_secs = 0.0;
+            self.status_message = "Finished queue.".to_string();
+        }
+    }
+
+    fn tracks_for_playlist(&self, playlist_id: &str) -> Vec<Track> {
+        let Some(pl) = self.playlists.iter().find(|p| p.id == playlist_id) else {
+            return Vec::new();
+        };
+        let all = self.db.list_tracks(0, 500).unwrap_or_default();
+        pl.track_ids
+            .iter()
+            .filter_map(|id| all.iter().find(|t| &t.id == id).cloned())
+            .collect()
     }
 
     fn record_active_play_event(&mut self, completed: bool) {
@@ -444,106 +1120,409 @@ impl RustuneApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let glass_alpha = if self.performance_mode { 1.0 } else { 0.65 };
-        let ambient = self.ambient_color();
-        let bg_color = if self.performance_mode {
-            Color::from_rgb8(14, 14, 20)
+        let p = &self.palette;
+        let alpha = if self.performance_mode {
+            1.0
         } else {
-            Color::from_rgb(
-                0.04 + ambient.r * 0.08,
-                0.04 + ambient.g * 0.08,
-                0.07 + ambient.b * 0.10,
-            )
+            p.glass_alpha
         };
+        let ambient = self.ambient_color();
 
-        let sidebar = self.view_sidebar(glass_alpha);
-        let stage = self.view_stage(glass_alpha, ambient);
-        let mut top_row = Row::new().spacing(10).height(Length::Fill);
-        top_row = top_row.push(sidebar).push(stage);
+        let top_bar = self.view_top_bar();
+        let mut middle = Row::new().spacing(8).height(Length::Fill);
+        middle = middle
+            .push(self.view_library_sidebar(alpha))
+            .push(self.view_stage(ambient));
         if self.show_queue {
-            top_row = top_row.push(self.view_queue(glass_alpha));
+            middle = middle.push(self.view_queue(alpha));
         }
+        let player_bar = self.view_player_bar(alpha);
 
-        let player_bar = self.view_player_bar(glass_alpha);
-        let root = column![top_row, player_bar]
-            .spacing(10)
-            .padding(10)
+        let root = column![top_bar, middle, player_bar]
+            .spacing(12)
+            .padding(Padding {
+                top: 10.0,
+                right: 12.0,
+                bottom: 12.0,
+                left: 12.0,
+            })
             .width(Length::Fill)
             .height(Length::Fill);
 
         container(root)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(bg_color)),
-                text_color: Some(Color::from_rgb8(245, 245, 247)),
-                ..Default::default()
-            })
+            .style(move |_| style::ambient_backdrop(p, ambient, self.performance_mode))
             .into()
     }
 
-    fn view_sidebar(&self, alpha: f32) -> Element<'_, Message> {
-        let nav_btn = |label: &'static str, target: View| {
-            let active = self.view == target;
-            button(text(label).size(13))
-                .width(Length::Fill)
-                .padding([8, 12])
-                .style(move |_, _| nav_button_style(active))
-                .on_press(Message::Navigate(target))
-        };
+    fn view_top_bar(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let home_active = self.view == View::Home;
+
+        let logo_btn = button(
+            row![
+                icons::logo(24.0, Color::WHITE),
+                text("Rustune").size(15).color(p.text_primary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 8])
+        .style(move |_, status| style::icon_button(p, false, status))
+        .on_press(Message::Navigate(View::Home));
+
+        let home_btn = button(icons::home(
+            20.0,
+            if home_active {
+                Color::WHITE
+            } else {
+                p.text_secondary
+            },
+            home_active,
+        ))
+        .width(Length::Fixed(42.0))
+        .height(Length::Fixed(42.0))
+        .style(move |_, status| style::circle_surface_button(p, home_active, status))
+        .on_press(Message::Navigate(View::Home));
+
+        let search_pill = container(
+            row![
+                container(icons::search(18.0, p.text_secondary))
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+                text_input("What do you want to play?", &self.search_query)
+                    .on_input(Message::SearchQueryChanged)
+                    .size(13)
+                    .padding([8, 4])
+                    .style(move |_, status| style::bare_search_input(p, status))
+                    .width(Length::Fill),
+                button(
+                    container(icons::download(
+                        18.0,
+                        if self.view == View::Downloads {
+                            p.accent
+                        } else {
+                            p.text_secondary
+                        },
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fixed(30.0))
+                .height(Length::Fixed(30.0))
+                .padding(0)
+                .style(move |_, status| style::icon_button(p, self.view == View::Downloads, status))
+                .on_press(Message::Navigate(View::Downloads)),
+            ]
+            .spacing(8)
+            .padding([0, 12])
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
+        )
+        .width(Length::FillPortion(2))
+        .height(Length::Fixed(42.0))
+        .align_y(Vertical::Center)
+        .style(move |_| style::search_bar_container(p));
+
+        let center = row![home_btn, search_pill]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fixed(470.0));
 
         let offline_label = if self.offline_strict {
-            "Offline Strict: ON"
+            "Offline strict"
         } else {
-            "Offline Strict: OFF"
+            "Online"
         };
-        let perf_label = if self.performance_mode {
-            "Perf Mode: ON"
-        } else {
-            "Perf Mode: OFF"
-        };
+        let offline_btn = button(
+            row![
+                icons::shield(
+                    14.0,
+                    if self.offline_strict {
+                        Color::BLACK
+                    } else {
+                        p.text_primary
+                    }
+                ),
+                text(offline_label).size(12),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 14])
+        .style(move |_, status| {
+            if self.offline_strict {
+                style::white_pill_button(status)
+            } else {
+                style::create_pill_button(p, status)
+            }
+        })
+        .on_press(Message::ToggleOfflineStrict);
 
-        let content = column![
-            text("Rustune").size(20),
-            text("Iced + Mica · v0.1 MVP")
-                .size(11)
-                .color(Color::from_rgb8(161, 161, 170)),
-            text("LIBRARY")
-                .size(10)
-                .color(Color::from_rgb8(161, 161, 170)),
-            nav_btn("Home", View::Home),
-            nav_btn("Search (FTS5)", View::Search),
-            nav_btn("Playlists", View::Playlists),
-            nav_btn("Stats", View::Stats),
-            nav_btn("Download Manager", View::Downloads),
-            text("AUTO-ORGANIZED")
-                .size(10)
-                .color(Color::from_rgb8(161, 161, 170)),
-            nav_btn("By Artist", View::Artists),
-            nav_btn("By Genre", View::Formats),
-            container(text("")).height(Length::Fill),
-            button(text(offline_label).size(12))
-                .width(Length::Fill)
-                .padding([8, 10])
-                .on_press(Message::ToggleOfflineStrict),
-            button(text(perf_label).size(12))
-                .width(Length::Fill)
-                .padding([8, 10])
-                .on_press(Message::TogglePerformanceMode),
+        let stats_active = self.view == View::Stats;
+        let stats_btn = button(icons::chart(
+            18.0,
+            if stats_active {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, stats_active, status))
+        .on_press(Message::Navigate(View::Stats));
+
+        let blur_btn = button(icons::layers(
+            18.0,
+            if self.performance_mode {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, self.performance_mode, status))
+        .on_press(Message::TogglePerformanceMode);
+
+        let hot_btn = button(icons::refresh(
+            17.0,
+            if self.hot_reload_enabled {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, self.hot_reload_enabled, status))
+        .on_press(Message::ToggleHotReload);
+
+        let win_controls = row![
+            button(
+                container(icons::minimize(18.0, p.text_secondary))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .style(move |_, status| style::icon_button(p, false, status))
+            .on_press(Message::MinimizeWindow),
+            button(
+                container(icons::maximize(15.0, p.text_secondary))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .style(move |_, status| style::icon_button(p, false, status))
+            .on_press(Message::ToggleMaximizeWindow),
+            button(
+                container(icons::close(17.0, p.text_primary))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .style(|_, status| style::window_close_button(status))
+            .on_press(Message::CloseWindow),
         ]
-        .spacing(6)
-        .padding(14);
+        .spacing(4)
+        .align_y(Alignment::Center);
 
-        container(content)
-            .width(Length::Fixed(230.0))
-            .height(Length::Fill)
-            .style(move |_| glass_panel_style(alpha))
+        let right = row![
+            offline_btn,
+            stats_btn,
+            blur_btn,
+            hot_btn,
+            Space::new().width(6),
+            win_controls,
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let drag_left = mouse_area(container(
+            Space::new().width(Length::Fill).height(Length::Fill),
+        ))
+        .on_press(Message::DragWindow);
+        let drag_right = mouse_area(container(
+            Space::new().width(Length::Fill).height(Length::Fill),
+        ))
+        .on_press(Message::DragWindow);
+
+        row![logo_btn, drag_left, center, drag_right, right,]
+            .padding([2, 6])
+            .align_y(Alignment::Center)
+            .height(Length::Fixed(46.0))
             .into()
     }
 
-    fn view_stage(&self, alpha: f32, ambient: Color) -> Element<'_, Message> {
+    fn view_library_sidebar(&self, alpha: f32) -> Element<'_, Message> {
+        let p = &self.palette;
+
+        let header = row![
+            icons::library(20.0, p.text_secondary),
+            text("Your Library").size(15).color(p.text_primary),
+            Space::new().width(Length::Fill),
+            button(
+                row![
+                    icons::plus(14.0, p.text_primary),
+                    text("Create").size(12).color(p.text_primary),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(move |_, status| style::create_pill_button(p, status))
+            .on_press(Message::Navigate(View::Playlists)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let chip = |label: &'static str, target: LibraryFilter| {
+            let active = self.filter == target;
+            button(text(label).size(12))
+                .padding([5, 11])
+                .style(move |_, status| style::chip_button(p, active, status))
+                .on_press(Message::SetFilter(target))
+        };
+
+        let chips = row![
+            chip("Playlists", LibraryFilter::Playlists),
+            chip("Artists", LibraryFilter::Artists),
+            chip("Genres", LibraryFilter::Genres),
+        ]
+        .spacing(6);
+
+        let mut list = Column::new().spacing(2);
+
+        // Pinned All Tracks entry.
+        if self.filter == LibraryFilter::All || self.filter == LibraryFilter::Playlists {
+            let count = self.tracks.len();
+            let sub = if count == 1 {
+                "Library, 1 song".to_string()
+            } else {
+                format!("Library, {count} songs")
+            };
+            list = list.push(sidebar_item(
+                p,
+                "All Tracks",
+                &sub,
+                Color::from_rgb8(69, 44, 179),
+                6.0,
+                icons::music(18.0, Color::WHITE).into(),
+                self.view == View::Home,
+                Message::Navigate(View::Home),
+            ));
+        }
+
+        // Real playlists from SQLite.
+        if self.filter == LibraryFilter::All || self.filter == LibraryFilter::Playlists {
+            for (i, pl) in self.playlists.iter().enumerate() {
+                let real_count = self.tracks_for_playlist(&pl.id).len();
+                let sub = if real_count == 1 {
+                    "Playlist, 1 track".to_string()
+                } else {
+                    format!("Playlist, {real_count} tracks")
+                };
+                list = list.push(sidebar_item(
+                    p,
+                    &pl.name,
+                    &sub,
+                    self.sleeve_color(i + 1),
+                    6.0,
+                    text(monogram(&pl.name)).size(13).color(Color::WHITE).into(),
+                    self.view == View::Playlists
+                        && self.selected_playlist_id.as_deref() == Some(pl.id.as_str()),
+                    Message::OpenPlaylist(pl.id.clone()),
+                ));
+            }
+        }
+
+        // Grouped artists (circular avatar tiles matching reference).
+        if self.filter == LibraryFilter::All || self.filter == LibraryFilter::Artists {
+            let mut artists: BTreeMap<String, usize> = BTreeMap::new();
+            for t in &self.tracks {
+                *artists.entry(t.artist.clone()).or_insert(0) += 1;
+            }
+            for (i, (name, count)) in artists.into_iter().enumerate() {
+                let sub = if count == 1 {
+                    "Artist, 1 song".to_string()
+                } else {
+                    format!("Artist, {count} songs")
+                };
+                list = list.push(sidebar_item(
+                    p,
+                    &name,
+                    &sub,
+                    self.sleeve_color(i + 2),
+                    style::RADIUS_PILL,
+                    text(monogram(&name)).size(13).color(Color::WHITE).into(),
+                    false,
+                    Message::Navigate(View::Artists),
+                ));
+            }
+        }
+
+        // Grouped genres (folder tiles matching reference).
+        if self.filter == LibraryFilter::Genres {
+            let mut genres: BTreeMap<String, usize> = BTreeMap::new();
+            for t in &self.tracks {
+                let key = t.genre.clone().unwrap_or_else(|| "Untagged".to_string());
+                *genres.entry(key).or_insert(0) += 1;
+            }
+            for (i, (name, count)) in genres.into_iter().enumerate() {
+                let sub = if count == 1 {
+                    "Genre, 1 song".to_string()
+                } else {
+                    format!("Genre, {count} songs")
+                };
+                list = list.push(sidebar_item(
+                    p,
+                    &name,
+                    &sub,
+                    self.sleeve_color(i),
+                    6.0,
+                    icons::folder(18.0, p.text_secondary).into(),
+                    false,
+                    Message::Navigate(View::Formats),
+                ));
+            }
+        }
+
+        container(
+            column![
+                header,
+                chips,
+                scrollable(list)
+                    .height(Length::Fill)
+                    .style(move |_, status| style::quiet_scrollable(p, status)),
+            ]
+            .spacing(12)
+            .padding([14, 12]),
+        )
+        .width(Length::Fixed(262.0))
+        .height(Length::Fill)
+        .style(move |_| style::side_panel(p, alpha))
+        .into()
+    }
+
+    fn view_stage(&self, ambient: Color) -> Element<'_, Message> {
+        let p = &self.palette;
         let body: Element<'_, Message> = match self.view {
-            View::Home => self.view_home(ambient),
+            View::Home => self.view_home(),
             View::Search => self.view_search(),
             View::Playlists => self.view_playlists(),
             View::Stats => self.view_stats(),
@@ -552,477 +1531,1499 @@ impl RustuneApp {
             View::Formats => self.view_grouped(false),
         };
 
-        let snap = self.player.snapshot();
-        let mode = if snap.hardware_audio {
-            "cpal"
-        } else {
-            "headless"
-        };
-        let status_bar = text(format!(
-            "{}  |  audio: {mode} · underruns={}",
-            self.status_message, snap.underruns
-        ))
-        .size(11)
-        .color(Color::from_rgb8(161, 161, 170));
+        let status = text(&self.status_message).size(11).color(p.text_tertiary);
 
         container(
-            column![container(body).height(Length::Fill), status_bar]
-                .spacing(10)
-                .padding(18),
+            column![
+                container(body).height(Length::Fill).width(Length::Fill),
+                status,
+            ]
+            .spacing(8)
+            .padding(Padding {
+                top: 16.0,
+                right: 20.0,
+                bottom: 8.0,
+                left: 20.0,
+            }),
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| glass_panel_style(alpha))
+        .style(move |_| style::stage_panel(p, ambient, self.performance_mode))
         .into()
     }
 
-    fn view_home(&self, ambient: Color) -> Element<'_, Message> {
-        let scrim = needs_dark_scrim(self.ambient_hex());
-        let hero_bg = if self.performance_mode || scrim {
-            Color::from_rgba(0.07, 0.07, 0.09, 0.85)
-        } else {
-            Color::from_rgba(ambient.r, ambient.g, ambient.b, 0.25)
+    fn view_home(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+
+        let chip = |label: &'static str, target: LibraryFilter| {
+            let active = self.filter == target;
+            button(text(label).size(12))
+                .padding([6, 13])
+                .style(move |_, status| style::chip_button(p, active, status))
+                .on_press(Message::SetFilter(target))
         };
 
-        let hero = container(
-            row![
-                column![
-                    text("Offline Library").size(24),
-                    text(format!(
-                        "{} tracks · SQLite WAL + FTS5 · Mica-ready",
-                        self.tracks.len()
-                    ))
-                    .size(12)
-                    .color(Color::from_rgb8(190, 190, 200)),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                button(text("Smart Shuffle").size(12))
-                    .padding([8, 12])
-                    .on_press(Message::SmartShuffle),
-                button(text(if self.player.state() == PlaybackState::Playing {
-                    "Pause"
-                } else {
-                    "Play"
-                }))
-                .padding([8, 16])
-                .on_press(Message::TogglePlayPause),
-            ]
-            .spacing(10)
-            .padding(16),
-        )
-        .style(move |_| container::Style {
-            background: Some(Background::Color(hero_bg)),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            ..Default::default()
-        });
-
-        let scan_bar = row![
-            text_input("Local folder path to scan...", &self.scan_root)
-                .on_input(Message::ScanRootChanged)
-                .padding(8)
-                .width(Length::Fill),
-            button(text("Scan Folder").size(12))
-                .padding([8, 14])
-                .on_press(Message::RunScan),
+        let filter_row = row![
+            chip("All", LibraryFilter::All),
+            chip("Playlists", LibraryFilter::Playlists),
+            chip("Artists", LibraryFilter::Artists),
+            chip("Genres", LibraryFilter::Genres),
         ]
         .spacing(8);
 
-        let rows =
-            self.tracks
-                .iter()
-                .enumerate()
-                .fold(Column::new().spacing(4), |col, (idx, track)| {
-                    let is_current = self.current_index == Some(idx);
-                    let fmt = if track.format.is_empty() {
-                        "LOCAL"
-                    } else {
-                        track.format.as_str()
-                    };
-                    let label = format!(
-                        "{:>2}.  {}  —  {}  [{} · {}]",
-                        idx + 1,
-                        track.title,
-                        track.artist,
-                        fmt.to_ascii_uppercase(),
-                        format_duration_ms(track.duration_ms)
-                    );
-                    col.push(
-                        button(text(label).size(13))
-                            .width(Length::Fill)
-                            .padding([8, 12])
-                            .style(move |_, _| nav_button_style(is_current))
-                            .on_press(Message::PlayTrack(idx)),
-                    )
-                });
+        // Quick-pick 2-column grid matching the reference screenshot.
+        let mut quick_col = Column::new().spacing(8);
+        let quick_tracks: Vec<(usize, &Track)> = self.tracks.iter().enumerate().take(6).collect();
+        for pair in quick_tracks.chunks(2) {
+            let mut r = Row::new().spacing(8);
+            for (idx, t) in pair {
+                let tint = self.sleeve_color(*idx);
+                let tile = button(
+                    row![
+                        container(text(monogram(&t.title)).size(14).color(Color::WHITE))
+                            .width(Length::Fixed(48.0))
+                            .height(Length::Fixed(48.0))
+                            .align_x(Horizontal::Center)
+                            .align_y(Vertical::Center)
+                            .style(move |_| style::cover_tile(tint, 4.0)),
+                        text(&t.title).size(13).color(p.text_primary),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(0)
+                .style(move |_, status| style::quick_tile_button(p, status))
+                .on_press(Message::PlayTrack(*idx));
+                r = r.push(tile);
+            }
+            if pair.len() == 1 {
+                r = r.push(Space::new().width(Length::Fill));
+            }
+            quick_col = quick_col.push(r);
+        }
 
-        column![hero, scan_bar, scrollable(rows).height(Length::Fill)]
-            .spacing(12)
+        // Featured track row (mirrors "New release from ..." in the reference).
+        let featured: Element<'_, Message> = if let Some(track) = self.current_track() {
+            let feat_idx = self.current_index.unwrap_or(0);
+            let tint = self.sleeve_color(feat_idx);
+            let is_playing = self.player.state() == PlaybackState::Playing;
+            let album = track.album.as_deref().unwrap_or("Single");
+
+            let play_circle = button(if is_playing {
+                icons::pause(18.0, Color::BLACK)
+            } else {
+                icons::play(18.0, Color::BLACK)
+            })
+            .width(Length::Fixed(40.0))
+            .height(Length::Fixed(40.0))
+            .style(|_, status| style::white_pill_button(status))
+            .on_press(Message::TogglePlayPause);
+
+            let add_btn = button(icons::plus_circle(24.0, p.text_secondary))
+                .padding(4)
+                .style(move |_, status| style::icon_button(p, false, status))
+                .on_press(Message::Navigate(View::Playlists));
+
+            column![
+                row![
+                    container(text(monogram(&track.artist)).size(12).color(Color::WHITE))
+                        .width(Length::Fixed(28.0))
+                        .height(Length::Fixed(28.0))
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center)
+                        .style(move |_| style::cover_tile(tint, style::RADIUS_PILL)),
+                    column![
+                        text("Now in focus").size(11).color(p.text_secondary),
+                        text(&track.artist).size(15).color(p.text_primary),
+                    ]
+                    .spacing(1),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    container(text(monogram(&track.title)).size(38).color(Color::WHITE))
+                        .width(Length::Fixed(132.0))
+                        .height(Length::Fixed(132.0))
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center)
+                        .style(move |_| style::cover_tile(tint, 8.0)),
+                    column![
+                        text(format!("{album}, {}", track.artist))
+                            .size(12)
+                            .color(p.text_secondary),
+                        text(&track.title).size(26).color(p.text_primary),
+                        Space::new().height(8),
+                        row![play_circle, add_btn]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                    ]
+                    .spacing(4),
+                ]
+                .spacing(18)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10)
+            .into()
+        } else {
+            container(
+                column![
+                    text("Your library is empty.")
+                        .size(16)
+                        .color(p.text_primary),
+                    text("Scan a local music folder below to start playing.")
+                        .size(13)
+                        .color(p.text_secondary),
+                ]
+                .spacing(4),
+            )
+            .padding(20)
+            .width(Length::Fill)
+            .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.04)))
+            .into()
+        };
+
+        // Uniform 5-column Recents shelf: equal card widths, rounded squares, truncated text.
+        let mut shelf_row = Row::new().spacing(12);
+        let shelf_count = self.tracks.len().min(5);
+        for (idx, t) in self.tracks.iter().enumerate().take(shelf_count) {
+            let tint = self.sleeve_color(idx);
+            let card = button(
+                column![
+                    container(text(monogram(&t.title)).size(24).color(Color::WHITE))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(108.0))
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center)
+                        .style(move |_| style::cover_tile(tint, 10.0)),
+                    text(truncate_label(&t.title, 18))
+                        .size(12)
+                        .color(p.text_primary),
+                    text(truncate_label(&t.artist, 20))
+                        .size(11)
+                        .color(p.text_secondary),
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(10)
+            .style(move |_, status| style::shelf_card_button(p, status))
+            .on_press(Message::PlayTrack(idx));
+            shelf_row = shelf_row.push(card);
+        }
+        for _ in shelf_count..5 {
+            shelf_row = shelf_row.push(Space::new().width(Length::Fill));
+        }
+
+        let scan_bar = row![
+            icons::folder(16.0, p.text_secondary),
+            text_input("Add a local folder path to scan", &self.scan_root)
+                .on_input(Message::ScanRootChanged)
+                .padding([8, 12])
+                .size(12)
+                .style(move |_, status| style::text_field(p, status))
+                .width(Length::Fill),
+            button(text("Scan").size(12))
+                .padding([8, 16])
+                .style(move |_, status| style::create_pill_button(p, status))
+                .on_press(Message::RunScan),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        // Route center content when user selects a specific filter chip.
+        let body: Element<'_, Message> = match self.filter {
+            LibraryFilter::Playlists => {
+                return column![filter_row, self.view_playlists()]
+                    .spacing(14)
+                    .into()
+            }
+            LibraryFilter::Artists => {
+                return column![filter_row, self.view_grouped(true)]
+                    .spacing(14)
+                    .into()
+            }
+            LibraryFilter::Genres => {
+                return column![filter_row, self.view_grouped(false)]
+                    .spacing(14)
+                    .into()
+            }
+            LibraryFilter::All => column![
+                quick_col,
+                featured,
+                row![
+                    text("Recents").size(18).color(p.text_primary),
+                    Space::new().width(Length::Fill),
+                    button(text("Shuffle all").size(12).color(p.text_secondary))
+                        .padding([4, 8])
+                        .style(move |_, status| style::icon_button(p, false, status))
+                        .on_press(Message::SmartShuffle),
+                ]
+                .align_y(Alignment::Center),
+                shelf_row,
+                rule::horizontal(1).style(move |_| style::hairline_rule(p)),
+                scan_bar,
+            ]
+            .spacing(16)
+            .into(),
+        };
+
+        let content = column![filter_row, body].spacing(16);
+
+        scrollable(content)
+            .height(Length::Fill)
+            .style(move |_, status| style::quiet_scrollable(p, status))
             .into()
     }
 
     fn view_search(&self) -> Element<'_, Message> {
-        let input = text_input(
-            "Instant FTS5 prefix search (title, artist, album)...",
-            &self.search_query,
-        )
-        .on_input(Message::SearchQueryChanged)
-        .padding(10);
+        let p = &self.palette;
+        let body: Element<'_, Message> = if self.search_results.is_empty() {
+            container(
+                column![
+                    text(format!("No tracks match \"{}\".", self.search_query.trim()))
+                        .size(15)
+                        .color(p.text_primary),
+                    text("Try another title, artist, or album.")
+                        .size(12)
+                        .color(p.text_secondary),
+                ]
+                .spacing(4),
+            )
+            .padding(24)
+            .width(Length::Fill)
+            .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.04)))
+            .into()
+        } else {
+            let list = self.search_results.iter().enumerate().fold(
+                Column::new().spacing(2),
+                |col, (display_idx, track)| {
+                    let target_idx = self
+                        .tracks
+                        .iter()
+                        .position(|t| t.id == track.id)
+                        .unwrap_or(display_idx);
+                    let active = self.current_index == Some(target_idx);
+                    let tint = self.sleeve_color(target_idx);
+                    let fmt = if track.format.is_empty() {
+                        "FILE".to_string()
+                    } else {
+                        track.format.to_ascii_uppercase()
+                    };
+                    let inner = row![
+                        container(text(monogram(&track.title)).size(12).color(Color::WHITE))
+                            .width(Length::Fixed(40.0))
+                            .height(Length::Fixed(40.0))
+                            .align_x(Horizontal::Center)
+                            .align_y(Vertical::Center)
+                            .style(move |_| style::cover_tile(tint, 4.0)),
+                        column![
+                            text(&track.title).size(13).color(if active {
+                                p.accent
+                            } else {
+                                p.text_primary
+                            }),
+                            text(&track.artist).size(11).color(p.text_secondary),
+                        ]
+                        .spacing(2)
+                        .width(Length::FillPortion(5)),
+                        text(track.album.as_deref().unwrap_or("Single"))
+                            .size(12)
+                            .color(p.text_secondary)
+                            .width(Length::FillPortion(3)),
+                        container(text(fmt).size(10).color(p.text_secondary))
+                            .padding([2, 6])
+                            .style(move |_| style::format_tag(p)),
+                        text(format_duration_ms(track.duration_ms))
+                            .size(12)
+                            .color(p.text_secondary)
+                            .width(Length::Fixed(46.0))
+                            .align_x(Horizontal::Right),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center);
 
-        let list = self
-            .search_results
-            .iter()
-            .fold(Column::new().spacing(4), |col, track| {
-                let target_idx = self.tracks.iter().position(|t| t.id == track.id);
-                let row_btn = button(
-                    text(format!(
-                        "{} — {} ({})",
-                        track.title,
-                        track.artist,
-                        track.album.as_deref().unwrap_or("Single")
-                    ))
-                    .size(13),
-                )
-                .width(Length::Fill)
-                .padding([8, 12])
-                .style(|_, _| nav_button_style(false));
-                if let Some(idx) = target_idx {
-                    col.push(row_btn.on_press(Message::PlayTrack(idx)))
-                } else {
-                    col.push(row_btn)
-                }
-            });
+                    col.push(
+                        row![
+                            button(inner)
+                                .width(Length::Fill)
+                                .padding([6, 10])
+                                .style(move |_, status| style::row_button(p, active, status))
+                                .on_press(Message::PlayTrack(target_idx)),
+                            delete_control(
+                                p,
+                                format!("tr:{}", track.id),
+                                self.pending_delete.as_deref(),
+                                Message::DeleteTrack(track.id.clone()),
+                                "Delete",
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                },
+            );
+            scrollable(list)
+                .height(Length::Fill)
+                .style(move |_, status| style::quiet_scrollable(p, status))
+                .into()
+        };
 
-        column![
-            text("Instant FTS5 Search").size(22),
-            input,
-            scrollable(list).height(Length::Fill),
-        ]
-        .spacing(12)
-        .into()
+        column![text("Search").size(24).color(p.text_primary), body]
+            .spacing(14)
+            .into()
     }
 
     fn view_playlists(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+
+        // Detail view when a playlist is selected.
+        if let Some(selected_id) = self.selected_playlist_id.as_deref() {
+            if let Some(pl) = self.playlists.iter().find(|item| item.id == selected_id) {
+                let pl_tracks = self.tracks_for_playlist(&pl.id);
+                let count = if pl_tracks.len() == 1 {
+                    "1 track".to_string()
+                } else {
+                    format!("{} tracks", pl_tracks.len())
+                };
+                let pid_play = pl.id.clone();
+                let pid_add = pl.id.clone();
+                let pid_rows = pl.id.clone();
+                let tint = self.sleeve_color(1);
+
+                let header = row![
+                    container(text(monogram(&pl.name)).size(28).color(Color::WHITE))
+                        .width(Length::Fixed(84.0))
+                        .height(Length::Fixed(84.0))
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center)
+                        .style(move |_| style::cover_tile(tint, 10.0)),
+                    column![
+                        text("Playlist").size(11).color(p.text_secondary),
+                        text(pl.name.clone()).size(26).color(p.text_primary),
+                        text(count).size(12).color(p.text_secondary),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    button(
+                        row![icons::play(14.0, Color::BLACK), text("Play").size(12)]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([9, 18])
+                    .style(|_, status| style::white_pill_button(status))
+                    .on_press(Message::PlayPlaylist(pid_play)),
+                    button(text("Add current").size(12))
+                        .padding([9, 14])
+                        .style(move |_, status| style::create_pill_button(p, status))
+                        .on_press(Message::AddCurrentToPlaylist(pid_add)),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center);
+
+                let rename_bar = row![
+                    text_input("Playlist name", &self.rename_input)
+                        .on_input(Message::RenameInputChanged)
+                        .on_submit(Message::RenamePlaylist(pl.id.clone()))
+                        .padding([8, 12])
+                        .size(12)
+                        .style(move |_, status| style::text_field(p, status))
+                        .width(Length::Fill),
+                    button(text("Rename").size(12))
+                        .padding([8, 16])
+                        .style(move |_, status| style::create_pill_button(p, status))
+                        .on_press(Message::RenamePlaylist(pl.id.clone())),
+                    delete_control(
+                        p,
+                        format!("pl:{}", pl.id),
+                        self.pending_delete.as_deref(),
+                        Message::DeletePlaylist(pl.id.clone()),
+                        "Delete playlist",
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                let tracks_view: Element<'_, Message> = if pl_tracks.is_empty() {
+                    container(
+                        column![
+                            text("This playlist is empty.")
+                                .size(14)
+                                .color(p.text_primary),
+                            text("Play a track from Home or Search, then click Add current.")
+                                .size(12)
+                                .color(p.text_secondary),
+                        ]
+                        .spacing(4),
+                    )
+                    .padding(20)
+                    .width(Length::Fill)
+                    .style(move |_| {
+                        style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.04))
+                    })
+                    .into()
+                } else {
+                    let list = pl_tracks.into_iter().enumerate().fold(
+                        Column::new().spacing(2),
+                        |col, (idx, track)| {
+                            let is_active = self
+                                .current_track()
+                                .map(|c| c.id == track.id)
+                                .unwrap_or(false);
+                            let row_tint = self.sleeve_color(idx);
+                            let fmt = if track.format.is_empty() {
+                                "FILE".to_string()
+                            } else {
+                                track.format.to_ascii_uppercase()
+                            };
+                            let album_label = track.album.unwrap_or_else(|| "Single".to_string());
+                            let mono = monogram(&track.title);
+                            let remove_pl = pid_rows.clone();
+                            let remove_track = track.id.clone();
+                            col.push(
+                                row![
+                                    button(
+                                        row![
+                                            text(format!("{}", idx + 1))
+                                                .size(12)
+                                                .color(p.text_tertiary)
+                                                .width(Length::Fixed(24.0))
+                                                .align_x(Horizontal::Right),
+                                            container(text(mono).size(12).color(Color::WHITE))
+                                                .width(Length::Fixed(38.0))
+                                                .height(Length::Fixed(38.0))
+                                                .align_x(Horizontal::Center)
+                                                .align_y(Vertical::Center)
+                                                .style(move |_| style::cover_tile(row_tint, 6.0)),
+                                            column![
+                                                text(track.title).size(13).color(if is_active {
+                                                    p.accent
+                                                } else {
+                                                    p.text_primary
+                                                }),
+                                                text(track.artist).size(11).color(p.text_secondary),
+                                            ]
+                                            .spacing(2)
+                                            .width(Length::FillPortion(5)),
+                                            text(album_label)
+                                                .size(12)
+                                                .color(p.text_secondary)
+                                                .width(Length::FillPortion(3)),
+                                            container(text(fmt).size(10).color(p.text_secondary))
+                                                .padding([2, 6])
+                                                .style(move |_| style::format_tag(p)),
+                                            text(format_duration_ms(track.duration_ms))
+                                                .size(12)
+                                                .color(p.text_secondary)
+                                                .width(Length::Fixed(46.0))
+                                                .align_x(Horizontal::Right),
+                                        ]
+                                        .spacing(12)
+                                        .align_y(Alignment::Center),
+                                    )
+                                    .width(Length::Fill)
+                                    .padding([6, 10])
+                                    .style(move |_, status| style::row_button(p, is_active, status))
+                                    .on_press(
+                                        Message::PlayTrackFromPlaylist(pid_rows.clone(), idx)
+                                    ),
+                                    button(
+                                        container(icons::close(14.0, p.text_secondary))
+                                            .width(Length::Fill)
+                                            .height(Length::Fill)
+                                            .align_x(Horizontal::Center)
+                                            .align_y(Vertical::Center),
+                                    )
+                                    .width(Length::Fixed(30.0))
+                                    .height(Length::Fixed(30.0))
+                                    .padding(0)
+                                    .style(move |_, status| style::icon_button(p, false, status))
+                                    .on_press(Message::RemoveFromPlaylist(remove_pl, remove_track)),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                        },
+                    );
+                    scrollable(list)
+                        .height(Length::Fill)
+                        .style(move |_, status| style::quiet_scrollable(p, status))
+                        .into()
+                };
+
+                return column![
+                    button(text("Back to playlists").size(12).color(p.text_secondary))
+                        .padding([4, 8])
+                        .style(move |_, status| style::icon_button(p, false, status))
+                        .on_press(Message::ClosePlaylist),
+                    header,
+                    rename_bar,
+                    rule::horizontal(1).style(move |_| style::hairline_rule(p)),
+                    tracks_view,
+                ]
+                .spacing(14)
+                .into();
+            }
+        }
+
         let create_bar = row![
-            text_input("New playlist name...", &self.playlist_name_input)
+            text_input("New playlist name", &self.playlist_name_input)
                 .on_input(Message::PlaylistNameChanged)
-                .padding(8)
+                .padding([9, 12])
+                .size(13)
+                .style(move |_, status| style::text_field(p, status))
                 .width(Length::Fill),
-            button(text("Create Playlist").size(12))
-                .padding([8, 14])
+            button(text("Create").size(12))
+                .padding([9, 18])
+                .style(move |_, status| style::accent_button(p, status))
                 .on_press(Message::CreatePlaylist),
         ]
-        .spacing(8);
+        .spacing(8)
+        .align_y(Alignment::Center);
 
         let list: Element<'_, Message> = if self.playlists.is_empty() {
-            text("No custom playlists yet. Create one above to organize your library.")
-                .size(13)
-                .color(Color::from_rgb8(161, 161, 170))
-                .into()
+            container(
+                column![
+                    text("No playlists yet.").size(14).color(p.text_primary),
+                    text("Create one above to group tracks without moving files on disk.")
+                        .size(12)
+                        .color(p.text_secondary),
+                ]
+                .spacing(4),
+            )
+            .padding(20)
+            .width(Length::Fill)
+            .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.04)))
+            .into()
         } else {
-            let col = self
-                .playlists
-                .iter()
-                .fold(Column::new().spacing(8), |c, pl| {
-                    let pid = pl.id.clone();
-                    c.push(
-                        row![
-                            stat_card(pl.name.clone(), format!("{} track(s)", pl.track_ids.len())),
-                            button(text("+ Current Track").size(12))
-                                .padding([10, 12])
-                                .on_press(Message::AddCurrentToPlaylist(pid)),
-                        ]
-                        .spacing(8),
-                    )
-                });
-            scrollable(col).height(Length::Fill).into()
+            let col =
+                self.playlists
+                    .iter()
+                    .enumerate()
+                    .fold(Column::new().spacing(2), |c, (i, pl)| {
+                        let pid_open = pl.id.clone();
+                        let pid_play = pl.id.clone();
+                        let pid_add = pl.id.clone();
+                        let tint = self.sleeve_color(i + 1);
+                        let real_count = self.tracks_for_playlist(&pl.id).len();
+                        let count = if real_count == 1 {
+                            "1 track".to_string()
+                        } else {
+                            format!("{real_count} tracks")
+                        };
+                        c.push(
+                            row![
+                                button(
+                                    row![
+                                        container(
+                                            text(monogram(&pl.name)).size(13).color(Color::WHITE),
+                                        )
+                                        .width(Length::Fixed(42.0))
+                                        .height(Length::Fixed(42.0))
+                                        .align_x(Horizontal::Center)
+                                        .align_y(Vertical::Center)
+                                        .style(move |_| style::cover_tile(tint, 6.0)),
+                                        column![
+                                            text(pl.name.clone()).size(14).color(p.text_primary),
+                                            text(count).size(11).color(p.text_secondary),
+                                        ]
+                                        .spacing(2),
+                                    ]
+                                    .spacing(12)
+                                    .align_y(Alignment::Center),
+                                )
+                                .width(Length::Fill)
+                                .padding([6, 8])
+                                .style(move |_, status| style::row_button(p, false, status))
+                                .on_press(Message::OpenPlaylist(pid_open)),
+                                button(
+                                    row![icons::play(12.0, Color::BLACK), text("Play").size(12)]
+                                        .spacing(5)
+                                        .align_y(Alignment::Center),
+                                )
+                                .padding([6, 14])
+                                .style(|_, status| style::white_pill_button(status))
+                                .on_press(Message::PlayPlaylist(pid_play)),
+                                button(text("Add current").size(12))
+                                    .padding([6, 14])
+                                    .style(move |_, status| style::create_pill_button(p, status))
+                                    .on_press(Message::AddCurrentToPlaylist(pid_add)),
+                                delete_control(
+                                    p,
+                                    format!("pl:{}", pl.id),
+                                    self.pending_delete.as_deref(),
+                                    Message::DeletePlaylist(pl.id.clone()),
+                                    "Delete",
+                                ),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                    });
+            scrollable(col)
+                .height(Length::Fill)
+                .style(move |_, status| style::quiet_scrollable(p, status))
+                .into()
         };
 
         column![
-            text("Custom Playlists (Persisted in SQLite)").size(22),
+            text("Playlists").size(24).color(p.text_primary),
             create_bar,
             list,
-        ]
-        .spacing(12)
-        .into()
-    }
-
-    fn view_stats(&self) -> Element<'_, Message> {
-        let events = self.db.list_play_events(500).unwrap_or_default();
-        let summary = compute_summary(&events, now_epoch_ms());
-        let cards = row![
-            stat_card("Today", format_duration_ms(summary.today.listened_ms)),
-            stat_card("7 Days", format_duration_ms(summary.last_7d.listened_ms)),
-            stat_card("30 Days", format_duration_ms(summary.last_30d.listened_ms)),
-            stat_card("All Time", format_duration_ms(summary.all_time.listened_ms)),
-        ]
-        .spacing(10);
-
-        column![
-            text("Listening Stats (Local-Only)").size(22),
-            cards,
-            text(format!(
-                "Total valid scrobbles recorded locally: {}",
-                summary.all_time.play_count
-            ))
-            .size(13)
-            .color(Color::from_rgb8(161, 161, 170)),
-            text("Zero telemetry: play history never leaves your local SQLite database.")
-                .size(12)
-                .color(Color::from_rgb8(52, 211, 153)),
         ]
         .spacing(14)
         .into()
     }
 
-    fn view_downloads(&self) -> Element<'_, Message> {
-        let consent_row: Element<'_, Message> = if self.consent_accepted {
-            text("Disclaimer accepted · Strict HTTPS YouTube allowlist · argv-only yt-dlp sidecar")
-                .size(12)
-                .color(Color::from_rgb8(52, 211, 153))
-                .into()
-        } else {
-            row![
-                text("First-use consent required before enabling downloader features.").size(12),
-                button(text("I Understand").size(12))
-                    .padding([6, 12])
-                    .on_press(Message::AcceptConsent),
+    fn view_stats(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let events = self.db.list_play_events(500).unwrap_or_default();
+        let summary = compute_summary(&events, now_epoch_ms());
+
+        let lead = container(
+            column![
+                text("All time listening").size(12).color(p.text_secondary),
+                text(format_duration_ms(summary.all_time.listened_ms))
+                    .size(40)
+                    .color(p.text_primary),
+                text(format!(
+                    "{} valid plays recorded",
+                    summary.all_time.play_count
+                ))
+                .size(13)
+                .color(p.accent),
             ]
-            .spacing(10)
+            .spacing(6),
+        )
+        .padding([20, 22])
+        .width(Length::FillPortion(2))
+        .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.045)));
+
+        let period_row = |label: &'static str, value: String| {
+            column![
+                row![
+                    text(label).size(13).color(p.text_secondary),
+                    Space::new().width(Length::Fill),
+                    text(value).size(16).color(p.text_primary),
+                ]
+                .padding([12, 4])
+                .align_y(Alignment::Center),
+                rule::horizontal(1).style(move |_| style::hairline_rule(p)),
+            ]
+        };
+
+        let breakdown = column![
+            period_row("Today", format_duration_ms(summary.today.listened_ms)),
+            period_row(
+                "Last 7 days",
+                format_duration_ms(summary.last_7d.listened_ms)
+            ),
+            period_row(
+                "Last 30 days",
+                format_duration_ms(summary.last_30d.listened_ms)
+            ),
+        ]
+        .width(Length::FillPortion(3));
+
+        let snap = self.player.snapshot();
+        let src_rate = if snap.source_sample_rate > 0 {
+            format!("{:.1} kHz", snap.source_sample_rate as f32 / 1000.0)
+        } else {
+            "Idle".to_string()
+        };
+        let out_rate = format!("{:.1} kHz", snap.output_sample_rate as f32 / 1000.0);
+        let ch_label = match snap.channels {
+            1 => "Mono".to_string(),
+            2 => "Stereo".to_string(),
+            n => format!("{n} ch"),
+        };
+        let mode_label = if snap.source_sample_rate == 0 {
+            "Waiting for track"
+        } else if snap.bit_matched {
+            "Bit-matched passthrough"
+        } else {
+            "Hermite 4-point resampled"
+        };
+        let path_card = container(
+            column![
+                text("Audio path").size(14).color(p.text_primary),
+                row![
+                    column![
+                        text("Source").size(11).color(p.text_tertiary),
+                        text(src_rate).size(13).color(p.text_primary),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    column![
+                        text("Output").size(11).color(p.text_tertiary),
+                        text(out_rate).size(13).color(p.text_primary),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    column![
+                        text("Channels").size(11).color(p.text_tertiary),
+                        text(ch_label).size(13).color(p.text_primary),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    column![
+                        text("Resampler").size(11).color(p.text_tertiary),
+                        text(mode_label).size(13).color(p.accent),
+                    ]
+                    .spacing(2)
+                    .width(Length::FillPortion(2)),
+                    column![
+                        text("Underruns").size(11).color(p.text_tertiary),
+                        text(format!("{}", snap.underruns)).size(13).color(
+                            if snap.underruns == 0 {
+                                style::STATUS_OK
+                            } else {
+                                style::STATUS_ERR
+                            }
+                        ),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(12),
+            ]
+            .spacing(10),
+        )
+        .padding([16, 18])
+        .width(Length::Fill)
+        .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.045)));
+
+        column![
+            text("Listening").size(24).color(p.text_primary),
+            row![lead, breakdown].spacing(28).align_y(Alignment::Start),
+            path_card,
+            text("Stored locally in your database. Zero telemetry.")
+                .size(12)
+                .color(p.text_tertiary),
+        ]
+        .spacing(16)
+        .into()
+    }
+
+    fn view_downloads(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let consent_block: Element<'_, Message> = if self.consent_accepted {
+            container(
+                text("Personal archiving notice accepted. Only verified HTTPS YouTube links are allowed.")
+                    .size(12)
+                    .color(style::STATUS_OK),
+            )
+            .padding([12, 14])
+            .width(Length::Fill)
+            .style(move |_| {
+                style::callout_surface(p, Color::from_rgba(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0, 0.10))
+            })
+            .into()
+        } else {
+            container(
+                row![
+                    column![
+                        text("Personal archiving notice")
+                            .size(13)
+                            .color(p.text_primary),
+                        text("Download only content you have the right to save.")
+                            .size(12)
+                            .color(p.text_secondary),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    button(text("Accept").size(12))
+                        .padding([8, 16])
+                        .style(|_, status| style::white_pill_button(status))
+                        .on_press(Message::AcceptConsent),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            )
+            .padding([14, 16])
+            .width(Length::Fill)
+            .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.06)))
             .into()
         };
 
+        let ytdlp_block = match &self.yt_dlp_path {
+            Some(path) => {
+                let ver_label = self
+                    .yt_dlp_version
+                    .as_deref()
+                    .map(|v| format!(" ({v})"))
+                    .unwrap_or_default();
+                let update_label = if self.is_updating_yt_dlp {
+                    "Updating..."
+                } else {
+                    "Update yt-dlp"
+                };
+                container(
+                    row![
+                        text(format!("yt-dlp ready{ver_label}: {}", path.display()))
+                            .size(12)
+                            .color(style::STATUS_OK)
+                            .width(Length::Fill),
+                        button(text(update_label).size(11))
+                            .padding([6, 12])
+                            .style(move |_, status| style::create_pill_button(p, status))
+                            .on_press(Message::InstallOrUpdateYtDlp),
+                        button(text("Recheck").size(11))
+                            .padding([6, 12])
+                            .style(move |_, status| style::create_pill_button(p, status))
+                            .on_press(Message::RefreshYtDlp),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.05)))
+            }
+            None => {
+                let install_label = if self.is_updating_yt_dlp {
+                    "Installing..."
+                } else {
+                    "Install yt-dlp"
+                };
+                container(
+                    row![
+                        column![
+                            text("yt-dlp not installed yet")
+                                .size(13)
+                                .color(p.text_primary),
+                            text("Click Install yt-dlp to download the official SHA-256 verified binary, or it will auto-install on first import.")
+                                .size(12)
+                                .color(p.text_secondary),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text(install_label).size(12))
+                            .padding([8, 16])
+                            .style(move |_, status| style::accent_button(p, status))
+                            .on_press(Message::InstallOrUpdateYtDlp),
+                        button(text("Check again").size(12))
+                            .padding([8, 14])
+                            .style(move |_, status| style::create_pill_button(p, status))
+                            .on_press(Message::RefreshYtDlp),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([12, 14])
+                .width(Length::Fill)
+                .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.06)))
+            }
+        };
+
         let url_row = row![
-            text_input("https://music.youtube.com/watch?v=...", &self.url_input)
-                .on_input(Message::UrlInputChanged)
-                .padding(8)
-                .width(Length::Fill),
-            button(text("Validate URL").size(12))
-                .padding([8, 14])
+            text_input(
+                "https://music.youtube.com/playlist?list=... or watch?v=...",
+                &self.url_input,
+            )
+            .on_input(Message::UrlInputChanged)
+            .padding([10, 14])
+            .size(13)
+            .style(move |_, status| style::text_field(p, status))
+            .width(Length::Fill),
+            button(text("Validate").size(12))
+                .padding([9, 16])
+                .style(move |_, status| style::create_pill_button(p, status))
                 .on_press(Message::ValidateUrl),
+            button(
+                text(if self.is_importing {
+                    "Importing..."
+                } else {
+                    "Import & Download"
+                })
+                .size(12)
+            )
+            .padding([9, 18])
+            .style(move |_, status| style::accent_button(p, status))
+            .on_press(Message::StartImport),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let options_row = row![
+            text_input(
+                "Save to playlist name (optional)",
+                &self.import_playlist_name,
+            )
+            .on_input(Message::ImportPlaylistNameChanged)
+            .padding([8, 12])
+            .size(12)
+            .style(move |_, status| style::text_field(p, status))
+            .width(Length::Fill),
+            text_input(
+                "Download folder (default: downloads)",
+                &self.import_output_dir
+            )
+            .on_input(Message::ImportDirChanged)
+            .padding([8, 12])
+            .size(12)
+            .style(move |_, status| style::text_field(p, status))
+            .width(Length::Fill),
         ]
         .spacing(8);
 
         let feedback: Element<'_, Message> = match &self.url_validation_status {
-            Some((true, msg)) => text(msg)
-                .size(12)
-                .color(Color::from_rgb8(52, 211, 153))
-                .into(),
-            Some((false, msg)) => text(msg)
-                .size(12)
-                .color(Color::from_rgb8(248, 113, 113))
-                .into(),
-            None => text("Paste a YouTube / YT Music link to validate it safely.")
-                .size(12)
-                .color(Color::from_rgb8(161, 161, 170))
-                .into(),
+            Some((true, msg)) => text(msg).size(12).color(style::STATUS_OK).into(),
+            Some((false, msg)) => text(msg).size(12).color(style::STATUS_ERR).into(),
+            None => {
+                text("Paste a YouTube or YouTube Music track or playlist URL to import locally.")
+                    .size(12)
+                    .color(p.text_secondary)
+                    .into()
+            }
         };
 
-        column![
-            text("Download Manager (yt-dlp Sidecar)").size(22),
-            consent_row,
+        let mut content = column![
+            text("YouTube Import").size(24).color(p.text_primary),
+            consent_block,
+            ytdlp_block,
             url_row,
+            options_row,
             feedback,
         ]
-        .spacing(12)
-        .into()
+        .spacing(12);
+
+        if !self.import_log.is_empty() {
+            content = content.push(rule::horizontal(1).style(move |_| style::hairline_rule(p)));
+            content = content.push(text("Recent imports").size(14).color(p.text_primary));
+            for entry in self.import_log.iter().take(6) {
+                content = content.push(text(entry).size(12).color(p.text_secondary));
+            }
+        }
+
+        scrollable(content)
+            .height(Length::Fill)
+            .style(move |_, status| style::quiet_scrollable(p, status))
+            .into()
     }
 
     fn view_grouped(&self, by_artist: bool) -> Element<'_, Message> {
+        let p = &self.palette;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for t in &self.tracks {
             let key = if by_artist {
                 t.artist.clone()
             } else {
-                t.genre.clone().unwrap_or_else(|| "Unknown".to_string())
+                t.genre.clone().unwrap_or_else(|| "Untagged".to_string())
             };
             *counts.entry(key).or_insert(0) += 1;
         }
-        let heading = if by_artist {
-            "Auto-Organized by Artist"
-        } else {
-            "Auto-Organized by Genre"
-        };
-        let list = counts
-            .into_iter()
-            .fold(Column::new().spacing(6), |col, (name, count)| {
-                col.push(stat_card(name, format!("{count} track(s)")))
-            });
+        let heading = if by_artist { "Artists" } else { "Genres" };
+        let radius = if by_artist { style::RADIUS_PILL } else { 8.0 };
+
+        let mut grid = Column::new().spacing(12);
+        let items: Vec<(String, usize)> = counts.into_iter().collect();
+        for chunk in items.chunks(4) {
+            let mut r = Row::new().spacing(12);
+            for (offset, (name, count)) in chunk.iter().enumerate() {
+                let tint = self.sleeve_color(offset + 2);
+                let count_str = if *count == 1 {
+                    "1 song".to_string()
+                } else {
+                    format!("{count} songs")
+                };
+                r = r.push(
+                    container(
+                        column![
+                            container(text(monogram(name)).size(24).color(Color::WHITE))
+                                .width(Length::Fixed(104.0))
+                                .height(Length::Fixed(104.0))
+                                .align_x(Horizontal::Center)
+                                .align_y(Vertical::Center)
+                                .style(move |_| style::cover_tile(tint, radius)),
+                            text(name.clone()).size(13).color(p.text_primary),
+                            text(count_str).size(11).color(p.text_secondary),
+                        ]
+                        .spacing(6),
+                    )
+                    .padding(10)
+                    .width(Length::Fill),
+                );
+            }
+            for _ in chunk.len()..4 {
+                r = r.push(Space::new().width(Length::Fill));
+            }
+            grid = grid.push(r);
+        }
 
         column![
-            text(heading).size(22),
-            scrollable(list).height(Length::Fill)
+            text(heading).size(24).color(p.text_primary),
+            scrollable(grid)
+                .height(Length::Fill)
+                .style(move |_, status| style::quiet_scrollable(p, status)),
         ]
-        .spacing(12)
+        .spacing(14)
         .into()
     }
 
     fn view_queue(&self, alpha: f32) -> Element<'_, Message> {
-        let items =
-            self.tracks
-                .iter()
-                .enumerate()
-                .fold(Column::new().spacing(4), |col, (idx, t)| {
-                    let active = self.current_index == Some(idx);
-                    col.push(
-                        button(text(format!("{}\n{}", t.title, t.artist)).size(12))
-                            .width(Length::Fill)
-                            .padding([6, 10])
-                            .style(move |_, _| nav_button_style(active))
-                            .on_press(Message::PlayTrack(idx)),
-                    )
-                });
+        let p = &self.palette;
+        let header = row![
+            text("Queue").size(15).color(p.text_primary),
+            Space::new().width(Length::Fill),
+            button(icons::close(16.0, p.text_secondary))
+                .padding(6)
+                .style(move |_, status| style::icon_button(p, false, status))
+                .on_press(Message::ToggleQueue),
+        ]
+        .align_y(Alignment::Center);
 
-        container(
-            column![
-                text(format!("Up Next ({})", self.tracks.len())).size(14),
-                scrollable(items).height(Length::Fill),
-            ]
-            .spacing(8)
-            .padding(12),
-        )
-        .width(Length::Fixed(240.0))
-        .height(Length::Fill)
-        .style(move |_| glass_panel_style(alpha))
-        .into()
+        let body: Element<'_, Message> = if self.tracks.is_empty() {
+            container(
+                column![
+                    icons::queue(34.0, p.text_primary),
+                    text("Add to your queue").size(16).color(p.text_primary),
+                    text("Scan a local folder to populate your queue.")
+                        .size(12)
+                        .color(p.text_secondary),
+                    Space::new().height(8),
+                    button(text("Find something to play").size(12))
+                        .padding([10, 18])
+                        .style(|_, status| style::white_pill_button(status))
+                        .on_press(Message::Navigate(View::Home)),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+        } else {
+            let mut list = Column::new().spacing(4);
+            if let Some(idx) = self.current_index {
+                if let Some(t) = self.tracks.get(idx) {
+                    list = list.push(text("Now playing").size(13).color(p.text_primary));
+                    list = list.push(queue_row(p, idx, t, self.sleeve_color(idx), true));
+                    list = list.push(Space::new().height(8));
+                }
+            }
+            list = list.push(text("Next up").size(13).color(p.text_primary));
+            for (idx, t) in self.tracks.iter().enumerate() {
+                if self.current_index == Some(idx) {
+                    continue;
+                }
+                let is_dragging = self.dragging_queue_idx == Some(idx);
+                let is_drop_target = self.dragging_queue_idx.is_some()
+                    && self.dragging_queue_idx != Some(idx)
+                    && self.drag_hover_queue_idx == Some(idx);
+                list = list.push(queue_next_row(
+                    p,
+                    idx,
+                    t,
+                    self.sleeve_color(idx),
+                    is_dragging,
+                    is_drop_target,
+                ));
+            }
+            scrollable(list)
+                .height(Length::Fill)
+                .style(move |_, status| style::quiet_scrollable(p, status))
+                .into()
+        };
+
+        container(column![header, body].spacing(12).padding([14, 12]))
+            .width(Length::Fixed(272.0))
+            .height(Length::Fill)
+            .style(move |_| style::side_panel(p, alpha))
+            .into()
     }
 
     fn view_player_bar(&self, alpha: f32) -> Element<'_, Message> {
-        let (title, artist, max_secs) = match self.current_track() {
+        let p = &self.palette;
+        let (title, artist, max_secs, mono) = match self.current_track() {
             Some(t) => (
                 t.title.as_str(),
                 t.artist.as_str(),
                 (t.duration_ms as f32 / 1000.0).max(1.0),
+                monogram(&t.title),
             ),
-            None => ("Nothing playing", "Select a track", 1.0),
+            None => ("Nothing playing", "Select a track", 1.0, "R".to_string()),
         };
-        let repeat_label = match self.repeat_mode {
-            RepeatMode::Off => "Repeat: Off",
-            RepeatMode::All => "Repeat: All",
-            RepeatMode::One => "Repeat: One",
-        };
-        let play_label = if self.player.state() == PlaybackState::Playing {
-            "Pause"
-        } else {
-            "Play"
-        };
+        let is_playing = self.player.state() == PlaybackState::Playing;
+        let repeat_active = self.repeat_mode != RepeatMode::Off;
+        let sleeve_bg = self.ambient_color();
+        let muted = self.volume <= 0.001;
 
-        let left = column![
-            text(title).size(14),
-            text(artist).size(11).color(Color::from_rgb8(161, 161, 170)),
-        ]
-        .width(Length::Fixed(240.0));
-
-        let center = column![
-            row![
-                button(text("Shuffle").size(11))
-                    .padding([5, 10])
-                    .on_press(Message::SmartShuffle),
-                button(text("Prev").size(11))
-                    .padding([5, 10])
-                    .on_press(Message::PreviousTrack),
-                button(text(play_label).size(12))
-                    .padding([6, 16])
-                    .on_press(Message::TogglePlayPause),
-                button(text("Next").size(11))
-                    .padding([5, 10])
-                    .on_press(Message::NextTrack),
-                button(text(repeat_label).size(11))
-                    .padding([5, 10])
-                    .on_press(Message::CycleRepeat),
+        let left = row![
+            container(text(mono).size(15).color(Color::WHITE))
+                .width(Length::Fixed(48.0))
+                .height(Length::Fixed(48.0))
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
+                .style(move |_| style::cover_tile(sleeve_bg, 6.0)),
+            column![
+                text(title).size(13).color(p.text_primary),
+                text(artist).size(11).color(p.text_secondary),
             ]
-            .spacing(8),
-            slider(0.0..=max_secs, self.seek_secs, Message::SeekChanged),
+            .spacing(2),
         ]
-        .spacing(4)
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fixed(260.0));
+
+        let play_btn = button(if is_playing {
+            icons::pause(16.0, Color::BLACK)
+        } else {
+            icons::play(16.0, Color::BLACK)
+        })
+        .width(Length::Fixed(34.0))
+        .height(Length::Fixed(34.0))
+        .style(|_, status| style::white_pill_button(status))
+        .on_press(Message::TogglePlayPause);
+
+        let controls = row![
+            button(icons::shuffle(16.0, p.text_secondary))
+                .padding(6)
+                .style(move |_, status| style::icon_button(p, false, status))
+                .on_press(Message::SmartShuffle),
+            button(icons::prev(16.0, p.text_secondary))
+                .padding(6)
+                .style(move |_, status| style::icon_button(p, false, status))
+                .on_press(Message::PreviousTrack),
+            play_btn,
+            button(icons::next(16.0, p.text_secondary))
+                .padding(6)
+                .style(move |_, status| style::icon_button(p, false, status))
+                .on_press(Message::NextTrack),
+            button(icons::repeat(
+                16.0,
+                if repeat_active {
+                    p.accent
+                } else {
+                    p.text_secondary
+                }
+            ))
+            .padding(6)
+            .style(move |_, status| style::icon_button(p, repeat_active, status))
+            .on_press(Message::CycleRepeat),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let seek_row = row![
+            text(format_duration_ms((self.seek_secs * 1000.0) as u64))
+                .size(11)
+                .color(p.text_tertiary)
+                .width(Length::Fixed(34.0))
+                .align_x(Horizontal::Right),
+            slider(0.0..=max_secs, self.seek_secs, Message::SeekChanged)
+                .step(0.1_f32)
+                .style(move |_, status| style::spotify_slider(p, status))
+                .width(Length::Fill),
+            text(format_duration_ms((max_secs * 1000.0) as u64))
+                .size(11)
+                .color(p.text_tertiary)
+                .width(Length::Fixed(34.0)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
         .width(Length::Fill);
 
+        let center = column![controls, seek_row]
+            .spacing(4)
+            .align_x(Alignment::Center)
+            .width(Length::Fill);
+
         let right = row![
-            text("Vol").size(11).color(Color::from_rgb8(161, 161, 170)),
-            slider(0.0..=1.0, self.volume, Message::VolumeChanged).width(Length::Fixed(90.0)),
-            button(text("Queue").size(11))
-                .padding([5, 10])
-                .on_press(Message::ToggleQueue),
+            button(icons::queue(
+                17.0,
+                if self.show_queue {
+                    p.accent
+                } else {
+                    p.text_secondary
+                }
+            ))
+            .padding(6)
+            .style(move |_, status| style::icon_button(p, self.show_queue, status))
+            .on_press(Message::ToggleQueue),
+            button(icons::volume(17.0, p.text_secondary, muted))
+                .padding(6)
+                .style(move |_, status| style::icon_button(p, false, status))
+                .on_press(Message::ToggleMute),
+            slider(0.0..=1.0, self.volume, Message::VolumeChanged)
+                .step(0.01_f32)
+                .style(move |_, status| style::spotify_slider(p, status))
+                .width(Length::Fixed(96.0)),
         ]
-        .spacing(8);
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fixed(200.0));
 
-        container(row![left, center, right].spacing(16).padding([10, 16]))
-            .width(Length::Fill)
-            .style(move |_| glass_panel_style(alpha))
-            .into()
+        container(
+            row![left, center, right]
+                .spacing(20)
+                .padding([6, 12])
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(68.0))
+        .style(move |_| style::player_bar_panel(p, alpha))
+        .into()
     }
 }
 
-fn glass_panel_style(alpha: f32) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgba(
-            18.0 / 255.0,
-            18.0 / 255.0,
-            24.0 / 255.0,
-            alpha,
-        ))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-            width: 1.0,
-            radius: 14.0.into(),
-        },
-        text_color: Some(Color::from_rgb8(245, 245, 247)),
-        ..Default::default()
-    }
-}
-
-fn nav_button_style(active: bool) -> button::Style {
-    button::Style {
-        background: Some(Background::Color(if active {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
-        } else {
-            Color::TRANSPARENT
-        })),
-        border: Border {
-            color: if active {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-            } else {
-                Color::TRANSPARENT
-            },
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        text_color: if active {
-            Color::from_rgb8(255, 255, 255)
-        } else {
-            Color::from_rgb8(185, 185, 195)
-        },
-        ..Default::default()
-    }
-}
-
-fn stat_card<'a>(label: impl Into<String>, value: impl Into<String>) -> Element<'a, Message> {
-    container(
-        column![
-            text(label.into())
-                .size(11)
-                .color(Color::from_rgb8(161, 161, 170)),
-            text(value.into()).size(18),
+#[allow(clippy::too_many_arguments)]
+fn sidebar_item<'a>(
+    p: &'a Palette,
+    title: &str,
+    subtitle: &str,
+    tint: Color,
+    radius: f32,
+    art: Element<'a, Message>,
+    active: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    button(
+        row![
+            container(art)
+                .width(Length::Fixed(42.0))
+                .height(Length::Fixed(42.0))
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
+                .style(move |_| style::cover_tile(tint, radius)),
+            column![
+                text(title.to_string()).size(13).color(if active {
+                    p.accent
+                } else {
+                    p.text_primary
+                }),
+                text(subtitle.to_string()).size(11).color(p.text_secondary),
+            ]
+            .spacing(2),
         ]
-        .spacing(4)
-        .padding(14),
+        .spacing(10)
+        .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.05))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        text_color: Some(Color::from_rgb8(245, 245, 247)),
-        ..Default::default()
-    })
+    .padding([6, 6])
+    .style(move |_, status| style::row_button(p, active, status))
+    .on_press(on_press)
     .into()
+}
+
+/// Two-step destructive control: a trash icon first, then an explicit
+/// confirm button (plus a cancel icon) so nothing is deleted by one stray click.
+fn delete_control<'a>(
+    p: &'a Palette,
+    key: String,
+    pending: Option<&str>,
+    on_confirm: Message,
+    confirm_label: &'static str,
+) -> Element<'a, Message> {
+    if pending == Some(key.as_str()) {
+        row![
+            button(text(confirm_label).size(12))
+                .padding([6, 14])
+                .style(|_, status| style::danger_button(status))
+                .on_press(on_confirm),
+            button(
+                container(icons::close(14.0, p.text_secondary))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(30.0))
+            .height(Length::Fixed(30.0))
+            .padding(0)
+            .style(move |_, status| style::icon_button(p, false, status))
+            .on_press(Message::CancelDelete),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        button(
+            container(icons::trash(15.0, p.text_secondary))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(Length::Fixed(30.0))
+        .height(Length::Fixed(30.0))
+        .padding(0)
+        .style(move |_, status| style::icon_button(p, false, status))
+        .on_press(Message::RequestDelete(key))
+        .into()
+    }
+}
+
+fn queue_row<'a>(
+    p: &'a Palette,
+    idx: usize,
+    track: &'a Track,
+    tint: Color,
+    active: bool,
+) -> Element<'a, Message> {
+    button(
+        row![
+            container(text(monogram(&track.title)).size(12).color(Color::WHITE))
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(40.0))
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
+                .style(move |_| style::cover_tile(tint, 5.0)),
+            column![
+                text(&track.title)
+                    .size(13)
+                    .color(if active { p.accent } else { p.text_primary }),
+                text(&track.artist).size(11).color(p.text_secondary),
+            ]
+            .spacing(2),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([6, 6])
+    .style(move |_, status| style::row_button(p, active, status))
+    .on_press(Message::PlayTrack(idx))
+    .into()
+}
+
+fn queue_next_row<'a>(
+    p: &'a Palette,
+    idx: usize,
+    track: &'a Track,
+    tint: Color,
+    is_dragging: bool,
+    is_drop_target: bool,
+) -> Element<'a, Message> {
+    let grip_handle = mouse_area(
+        container(icons::grip(
+            15.0,
+            if is_dragging {
+                p.accent
+            } else {
+                p.text_tertiary
+            },
+        ))
+        .width(Length::Fixed(20.0))
+        .height(Length::Fixed(36.0))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center),
+    )
+    .on_press(Message::QueueDragStart(idx))
+    .interaction(if is_dragging {
+        mouse::Interaction::Grabbing
+    } else {
+        mouse::Interaction::Grab
+    });
+
+    let play_area = button(
+        row![
+            container(text(monogram(&track.title)).size(11).color(Color::WHITE))
+                .width(Length::Fixed(36.0))
+                .height(Length::Fixed(36.0))
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
+                .style(move |_| style::cover_tile(tint, 6.0)),
+            column![
+                text(&track.title).size(12).color(if is_dragging {
+                    p.accent
+                } else {
+                    p.text_primary
+                }),
+                text(&track.artist).size(11).color(p.text_secondary),
+            ]
+            .spacing(1),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([4, 4])
+    .style(move |_, status| style::row_button(p, is_dragging, status))
+    .on_press(Message::PlayTrack(idx));
+
+    let remove_btn = button(
+        container(icons::close(14.0, p.text_secondary))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .width(Length::Fixed(26.0))
+    .height(Length::Fixed(26.0))
+    .padding(0)
+    .style(move |_, status| style::icon_button(p, false, status))
+    .on_press(Message::QueueRemove(idx));
+
+    let content_row = container(
+        row![grip_handle, play_area, remove_btn]
+            .spacing(2)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .style(move |_| {
+        if is_dragging {
+            container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba(
+                    1.0, 1.0, 1.0, 0.08,
+                ))),
+                border: iced::Border {
+                    radius: p.radius_control.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        } else {
+            container::Style::default()
+        }
+    });
+
+    let drop_line: Element<'a, Message> = if is_drop_target {
+        container(Space::new().width(Length::Fill).height(Length::Fixed(2.0)))
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Color(p.accent)),
+                border: iced::Border {
+                    radius: style::RADIUS_PILL.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+    } else {
+        Space::new().height(Length::Fixed(0.0)).into()
+    };
+
+    mouse_area(column![drop_line, content_row].spacing(2))
+        .on_enter(Message::QueueDragEnter(idx))
+        .on_release(Message::QueueDrop)
+        .into()
+}
+
+fn monogram(title: &str) -> String {
+    let letters: String = title
+        .split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect();
+    if letters.is_empty() {
+        "R".to_string()
+    } else {
+        letters.to_ascii_uppercase()
+    }
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}...", head.trim_end())
+    } else {
+        head
+    }
 }
 
 fn format_duration_ms(ms: u64) -> String {
@@ -1037,70 +3038,4 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn demo_tracks() -> Vec<Track> {
-    let added_at_ms = now_epoch_ms();
-    vec![
-        Track {
-            id: "demo-1".to_string(),
-            title: "Midnight Glass".to_string(),
-            artist: "Aurora Vale".to_string(),
-            artists: vec!["Aurora Vale".to_string()],
-            album: Some("Refraction".to_string()),
-            genre: Some("Electronic".to_string()),
-            file_path: "tracks/midnight_glass.flac".to_string(),
-            duration_ms: 224_000,
-            file_size_bytes: 0,
-            modified_at_ms: added_at_ms,
-            format: "flac".to_string(),
-            content_hash: None,
-            added_at_ms,
-        },
-        Track {
-            id: "demo-2".to_string(),
-            title: "Neon Rain (feat. Kairo)".to_string(),
-            artist: "Solis".to_string(),
-            artists: vec!["Solis".to_string(), "Kairo".to_string()],
-            album: Some("City After 2AM".to_string()),
-            genre: Some("Synthwave".to_string()),
-            file_path: "tracks/neon_rain.opus".to_string(),
-            duration_ms: 198_000,
-            file_size_bytes: 0,
-            modified_at_ms: added_at_ms,
-            format: "opus".to_string(),
-            content_hash: None,
-            added_at_ms,
-        },
-        Track {
-            id: "demo-3".to_string(),
-            title: "Paper Lanterns".to_string(),
-            artist: "Hana Mori".to_string(),
-            artists: vec!["Hana Mori".to_string()],
-            album: Some("Quiet Hours".to_string()),
-            genre: Some("Lo-Fi".to_string()),
-            file_path: "tracks/paper_lanterns.mp3".to_string(),
-            duration_ms: 175_000,
-            file_size_bytes: 0,
-            modified_at_ms: added_at_ms,
-            format: "mp3".to_string(),
-            content_hash: None,
-            added_at_ms,
-        },
-        Track {
-            id: "demo-4".to_string(),
-            title: "Echoes in Jakarta".to_string(),
-            artist: "Nusa Sound".to_string(),
-            artists: vec!["Nusa Sound".to_string()],
-            album: Some("Monsoon".to_string()),
-            genre: Some("Ambient".to_string()),
-            file_path: "tracks/echoes_in_jakarta.flac".to_string(),
-            duration_ms: 263_000,
-            file_size_bytes: 0,
-            modified_at_ms: added_at_ms,
-            format: "flac".to_string(),
-            content_hash: None,
-            added_at_ms,
-        },
-    ]
 }
