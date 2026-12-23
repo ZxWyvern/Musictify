@@ -2,7 +2,7 @@
 //! lock-free ring-buffer streaming from `tokio` and UI threads (PRD §3.4 & §8.3).
 //!
 //! When compiled with `--features hardware-audio`, PCM samples are drained by
-//! [`CpalAudioOutput`] on the OS audio callback thread. Without that feature
+//! `CpalAudioOutput` on the OS audio callback thread. Without that feature
 //! (headless Linux / CI), samples are drained cleanly by a paced consumer so
 //! position tracking, seeking, and underrun telemetry still run end-to-end.
 
