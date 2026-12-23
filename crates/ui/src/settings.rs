@@ -32,6 +32,9 @@ pub struct AppSettings {
     pub setup_completed: bool,
     /// Preferred user-scoped installation directory.
     pub install_dir: String,
+    /// Enables ReplayGain loudness normalization when track tags are available.
+    #[serde(default)]
+    pub replay_gain_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -43,6 +46,7 @@ impl Default for AppSettings {
             consent_accepted: false,
             setup_completed: false,
             install_dir: String::new(),
+            replay_gain_enabled: false,
         }
     }
 }
@@ -177,9 +181,24 @@ mod tests {
             consent_accepted: true,
             setup_completed: true,
             install_dir: "C:/Users/Test/AppData/Local/Programs/Rustune".to_string(),
+            replay_gain_enabled: true,
         };
         save(&path, &settings).expect("save settings");
         assert_eq!(load(&path), settings);
+    }
+
+    #[test]
+    fn legacy_json_without_replay_gain_defaults_to_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(DEFAULT_SETTINGS_FILE);
+        fs::write(
+            &path,
+            r#"{"library_roots":["D:/Music"],"download_dir":"downloads","offline_strict":false,"consent_accepted":true}"#,
+        )
+        .expect("write legacy settings");
+        let loaded = load(&path);
+        assert!(!loaded.replay_gain_enabled);
+        assert!(loaded.consent_accepted);
     }
 
     #[test]

@@ -141,24 +141,24 @@ impl DownloadQueueWorker {
     }
 
     pub fn pause(&self) {
-        self.paused.store(true, Ordering::Relaxed);
+        self.paused.store(true, Ordering::Release);
     }
 
     pub fn resume(&self) {
-        self.paused.store(false, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Release);
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     /// Clears a prior cancellation signal before starting a new batch.
     pub fn reset_cancel(&self) {
-        self.cancelled.store(false, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Release);
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.paused.load(Ordering::Acquire)
     }
 
     /// Validates and deduplicates URLs by `yt_video_id`, returning accepted jobs
@@ -174,10 +174,17 @@ impl DownloadQueueWorker {
             return Err(DownloadError::ConsentRequired);
         }
 
-        let mut seen = self.seen_ids.lock().await;
-        let mut accepted = Vec::new();
+        // Validate all URLs before mutating `seen_ids` so a validation failure
+        // leaves worker deduplication state untouched.
+        let mut parsed = Vec::with_capacity(raw_urls.len());
         for &raw in raw_urls {
             let video_id = extract_yt_video_id(raw)?;
+            parsed.push((raw, video_id));
+        }
+
+        let mut seen = self.seen_ids.lock().await;
+        let mut accepted = Vec::new();
+        for (raw, video_id) in parsed {
             if seen.insert(video_id.clone()) {
                 accepted.push(QueuedDownload {
                     url: raw.to_string(),
@@ -208,6 +215,7 @@ impl DownloadQueueWorker {
 
             set.spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
+                    seen_ids.lock().await.remove(&job.video_id);
                     return DownloadJobResult {
                         video_id: job.video_id,
                         url: job.url,
@@ -222,10 +230,12 @@ impl DownloadQueueWorker {
                 let mut last_err = None;
 
                 while attempts < max_attempts {
-                    while paused.load(Ordering::Relaxed) && !cancelled.load(Ordering::Relaxed) {
+                    while paused.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire) {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    if cancelled.load(Ordering::Relaxed) {
+                    if cancelled.load(Ordering::Acquire) {
+                        // Allow cancelled jobs to be re-enqueued after `reset_cancel()`.
+                        seen_ids.lock().await.remove(&job.video_id);
                         return DownloadJobResult {
                             video_id: job.video_id,
                             url: job.url,
@@ -248,6 +258,16 @@ impl DownloadQueueWorker {
                         }
                         Err(err) => {
                             last_err = Some(err.to_string());
+                            if cancelled.load(Ordering::Acquire) {
+                                seen_ids.lock().await.remove(&job.video_id);
+                                return DownloadJobResult {
+                                    video_id: job.video_id,
+                                    url: job.url,
+                                    attempts,
+                                    succeeded: false,
+                                    error: Some(DownloadError::Cancelled.to_string()),
+                                };
+                            }
                             if attempts < max_attempts {
                                 let delay = retry_delay_ms(
                                     attempts - 1,
@@ -320,6 +340,28 @@ mod tests {
         }
     }
 
+    struct ToggleFailExecutor {
+        should_fail: AtomicBool,
+    }
+
+    impl DownloadExecutor for ToggleFailExecutor {
+        fn execute<'a>(
+            &'a self,
+            _job: &'a QueuedDownload,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DownloadError>> + Send + 'a>> {
+            Box::pin(async move {
+                if self.should_fail.load(Ordering::Acquire) {
+                    Err(DownloadError::ProcessFailed {
+                        code: Some(1),
+                        stderr: "failing".to_string(),
+                    })
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
     #[test]
     fn extracts_video_ids_and_applies_playlist_jitter() {
         assert_eq!(
@@ -333,6 +375,31 @@ mod tests {
         assert_eq!(jitter_delay_ms(50, 42), 0);
         let j = jitter_delay_ms(51, 42);
         assert!((300..1_500).contains(&j));
+    }
+
+    #[tokio::test]
+    async fn queue_config_default_is_fail_closed() {
+        let default_cfg = QueueConfig::default();
+        assert!(!default_cfg.consent_accepted);
+        assert!(default_cfg.offline_strict);
+        assert_eq!(default_cfg.max_concurrency, MAX_CONCURRENT_DOWNLOADS);
+
+        let offline_worker = DownloadQueueWorker::new(default_cfg);
+        let err = offline_worker
+            .enqueue_deduped(&["https://music.youtube.com/watch?v=vid1"])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::OfflineStrict));
+
+        let unconsented_worker = DownloadQueueWorker::new(QueueConfig {
+            offline_strict: false,
+            ..default_cfg
+        });
+        let err = unconsented_worker
+            .enqueue_deduped(&["https://music.youtube.com/watch?v=vid1"])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::ConsentRequired));
     }
 
     #[tokio::test]
@@ -371,5 +438,118 @@ mod tests {
         assert!(exec.peak.load(Ordering::SeqCst) <= MAX_CONCURRENT_DOWNLOADS);
         let vid2 = results.iter().find(|r| r.video_id == "vid2").unwrap();
         assert_eq!(vid2.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn cancel_reset_cancel_and_reenqueue_lifecycle() {
+        let cfg = QueueConfig {
+            max_concurrency: 2,
+            max_retries: 1,
+            backoff_base_ms: 5,
+            backoff_max_ms: 10,
+            offline_strict: false,
+            consent_accepted: true,
+        };
+        let worker = DownloadQueueWorker::new(cfg);
+        let urls = [
+            "https://music.youtube.com/watch?v=cancel1",
+            "https://music.youtube.com/watch?v=cancel2",
+        ];
+
+        let jobs = worker.enqueue_deduped(&urls).await.unwrap();
+        assert_eq!(jobs.len(), 2);
+
+        worker.pause();
+        assert!(worker.is_paused());
+        worker.cancel();
+
+        let exec = Arc::new(ToggleFailExecutor {
+            should_fail: AtomicBool::new(false),
+        });
+
+        let cancelled_results = worker.process_all(jobs, Arc::clone(&exec)).await;
+        assert_eq!(cancelled_results.len(), 2);
+        assert!(cancelled_results.iter().all(|r| !r.succeeded));
+        assert!(cancelled_results
+            .iter()
+            .all(|r| r.error.as_deref() == Some("download was cancelled")));
+
+        // Reset cancellation & unpause, then verify the same IDs can be re-enqueued.
+        worker.reset_cancel();
+        worker.resume();
+        assert!(!worker.is_paused());
+
+        let retried_jobs = worker.enqueue_deduped(&urls).await.unwrap();
+        assert_eq!(retried_jobs.len(), 2);
+
+        let ok_results = worker.process_all(retried_jobs, Arc::clone(&exec)).await;
+        assert_eq!(ok_results.len(), 2);
+        assert!(ok_results.iter().all(|r| r.succeeded && r.error.is_none()));
+
+        // Once succeeded, those IDs remain deduplicated.
+        let dupes = worker.enqueue_deduped(&urls).await.unwrap();
+        assert!(dupes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_video_id_is_removed_from_seen_ids_for_clean_retry() {
+        let cfg = QueueConfig {
+            max_concurrency: 1,
+            max_retries: 1,
+            backoff_base_ms: 1,
+            backoff_max_ms: 5,
+            offline_strict: false,
+            consent_accepted: true,
+        };
+        let worker = DownloadQueueWorker::new(cfg);
+        let urls = ["https://music.youtube.com/watch?v=retryable1"];
+
+        let jobs = worker.enqueue_deduped(&urls).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+
+        let exec = Arc::new(ToggleFailExecutor {
+            should_fail: AtomicBool::new(true),
+        });
+        let failed = worker.process_all(jobs, Arc::clone(&exec)).await;
+        assert_eq!(failed.len(), 1);
+        assert!(!failed[0].succeeded);
+        assert_eq!(failed[0].attempts, 2);
+
+        // Because the job exhausted retries and failed, `seen_ids` must allow re-enqueue.
+        exec.should_fail.store(false, Ordering::Release);
+        let retry_jobs = worker.enqueue_deduped(&urls).await.unwrap();
+        assert_eq!(retry_jobs.len(), 1);
+
+        let succeeded = worker.process_all(retry_jobs, Arc::clone(&exec)).await;
+        assert_eq!(succeeded.len(), 1);
+        assert!(succeeded[0].succeeded);
+
+        // After success, re-enqueuing the same video ID is deduplicated.
+        assert!(worker.enqueue_deduped(&urls).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn enqueue_deduped_validation_error_does_not_pollute_seen_ids() {
+        let cfg = QueueConfig {
+            offline_strict: false,
+            consent_accepted: true,
+            ..QueueConfig::default()
+        };
+        let worker = DownloadQueueWorker::new(cfg);
+
+        let err = worker
+            .enqueue_deduped(&[
+                "https://music.youtube.com/watch?v=clean1",
+                "http://evil.com/watch?v=bad",
+            ])
+            .await;
+        assert!(err.is_err());
+
+        let jobs = worker
+            .enqueue_deduped(&["https://music.youtube.com/watch?v=clean1"])
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].video_id, "clean1");
     }
 }

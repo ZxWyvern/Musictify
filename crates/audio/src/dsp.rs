@@ -6,6 +6,15 @@
 /// Threshold below which subnormal floats are flushed to exact zero.
 const DENORMAL_FLUSH_THRESHOLD: f32 = 1.0e-20;
 
+/// Minimum ReplayGain adjustment clamped before converting dB to linear gain.
+pub const REPLAY_GAIN_MIN_DB: f32 = -48.0;
+
+/// Maximum ReplayGain adjustment clamped before converting dB to linear gain.
+pub const REPLAY_GAIN_MAX_DB: f32 = 24.0;
+
+/// Maximum linear ReplayGain scalar returned when no peak headroom limit applies.
+const REPLAY_GAIN_MAX_LINEAR: f32 = 16.0;
+
 /// Converts a normalized UI slider value in `[0.0, 1.0]` to a perceptual
 /// linear amplitude gain using a smooth `-50 dB`-like quadratic/cubic blend.
 ///
@@ -21,6 +30,34 @@ pub fn perceptual_gain(volume: f32) -> f32 {
     }
     // Smooth perceptual taper: halfway (~0.5) is ~-12 dB instead of -6 dB.
     v * v
+}
+
+/// Converts a ReplayGain adjustment in dB to a linear amplitude scalar with
+/// optional true-peak anti-clipping protection.
+///
+/// Returns `1.0` when `enabled` is `false` or `gain_db` is non-finite.
+/// When `peak` is `Some(p)` with `p > 0.0` and finite, the gain is capped at
+/// `1.0 / p` so decoded peaks do not clip past full scale (`1.0`).
+#[inline]
+#[must_use]
+pub fn replay_gain_linear(gain_db: f32, peak: Option<f32>, enabled: bool) -> f32 {
+    if !enabled || !gain_db.is_finite() {
+        return 1.0;
+    }
+
+    let clamped_db = gain_db.clamp(REPLAY_GAIN_MIN_DB, REPLAY_GAIN_MAX_DB);
+    let mut linear = 10.0_f32.powf(clamped_db / 20.0);
+    if !linear.is_finite() || linear < 0.0 {
+        return 1.0;
+    }
+
+    if let Some(p) = peak {
+        if p.is_finite() && p > 0.0 {
+            linear = linear.min(1.0 / p);
+        }
+    }
+
+    flush_denormal(linear.min(REPLAY_GAIN_MAX_LINEAR))
 }
 
 /// Flushes denormalized floating-point values to zero to prevent CPU spikes.
@@ -47,8 +84,13 @@ impl GainSmoother {
         let sr = sample_rate.max(1) as f32;
         let samples = (sr * (ramp_ms.max(0.5) / 1000.0)).max(1.0);
         let coeff = 1.0 - (-2.0 / samples).exp();
+        let initial = if initial_gain.is_finite() {
+            initial_gain.max(0.0)
+        } else {
+            0.0
+        };
         Self {
-            current: initial_gain.clamp(0.0, 1.0),
+            current: initial,
             coeff,
         }
     }
@@ -56,6 +98,11 @@ impl GainSmoother {
     /// Advances the smoother one step toward `target` and returns the smoothed gain.
     #[inline]
     pub fn next(&mut self, target: f32) -> f32 {
+        let target = if target.is_finite() {
+            target.max(0.0)
+        } else {
+            self.current
+        };
         let diff = target - self.current;
         if diff.abs() < 1.0e-5 {
             self.current = target;
@@ -258,5 +305,48 @@ mod tests {
             "unexpected output frames: {out_frames}"
         );
         assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 0.9));
+    }
+
+    #[test]
+    fn replay_gain_linear_disabled_returns_unity() {
+        assert_eq!(replay_gain_linear(-9.0, Some(0.9), false), 1.0);
+        assert_eq!(replay_gain_linear(6.0, None, false), 1.0);
+    }
+
+    #[test]
+    fn replay_gain_linear_converts_db_and_clamps_to_peak() {
+        let unity = replay_gain_linear(0.0, None, true);
+        assert!((unity - 1.0).abs() < 1.0e-6);
+
+        let minus_6 = replay_gain_linear(-6.0, None, true);
+        assert!((minus_6 - 0.501_187_2).abs() < 1.0e-4);
+
+        // +6 dB is ~1.995x, but peak 0.8 limits safe linear gain to 1.25x.
+        let peak_clamped = replay_gain_linear(6.0, Some(0.8), true);
+        assert!((peak_clamped - 1.25).abs() < 1.0e-5);
+
+        // Negative gain is unaffected when below peak headroom.
+        let negative_with_peak = replay_gain_linear(-6.0, Some(0.8), true);
+        assert!((negative_with_peak - minus_6).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn replay_gain_linear_handles_non_finite_and_invalid_peak() {
+        assert_eq!(replay_gain_linear(f32::NAN, Some(0.5), true), 1.0);
+        assert_eq!(replay_gain_linear(f32::INFINITY, None, true), 1.0);
+        assert_eq!(replay_gain_linear(0.0, Some(0.0), true), 1.0);
+        assert_eq!(replay_gain_linear(0.0, Some(-0.5), true), 1.0);
+        assert_eq!(replay_gain_linear(0.0, Some(f32::NAN), true), 1.0);
+        assert!(replay_gain_linear(100.0, None, true) <= REPLAY_GAIN_MAX_LINEAR);
+    }
+
+    #[test]
+    fn gain_smoother_supports_positive_replay_gain_headroom() {
+        let mut s = GainSmoother::new(1.5, 48_000, 5.0);
+        assert!((s.current() - 1.5).abs() < 1.0e-6);
+        for _ in 0..2_000 {
+            s.next(2.0);
+        }
+        assert!((s.current() - 2.0).abs() < 1.0e-3);
     }
 }

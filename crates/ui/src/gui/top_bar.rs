@@ -1,0 +1,260 @@
+//! Top global navigation, search pill, mode toggles, and frameless window controls.
+
+use iced::alignment::{Horizontal, Vertical};
+use iced::widget::{button, container, mouse_area, row, text, text_input, Space};
+use iced::{Alignment, Color, Element, Length};
+
+use crate::icons;
+use crate::style;
+
+use super::{Message, RustuneApp, View};
+
+impl RustuneApp {
+    pub(super) fn view_top_bar(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let home_active = self.view == View::Home;
+
+        let brand_btn = button(text("Rustune").size(15).color(p.text_primary))
+            .padding([4, 8])
+            .style(move |_, status| style::icon_button(p, false, status))
+            .on_press(Message::Navigate(View::Home));
+
+        let home_btn = button(icons::home(
+            20.0,
+            if home_active {
+                Color::WHITE
+            } else {
+                p.text_secondary
+            },
+            home_active,
+        ))
+        .width(Length::Fixed(42.0))
+        .height(Length::Fixed(42.0))
+        .style(move |_, status| style::circle_surface_button(p, home_active, status))
+        .on_press(Message::Navigate(View::Home));
+
+        let search_pill = container(
+            row![
+                container(icons::search(18.0, p.text_secondary))
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+                text_input("What do you want to play?", &self.search_query)
+                    .on_input(Message::SearchQueryChanged)
+                    .size(13)
+                    .padding([8, 4])
+                    .style(move |_, status| style::bare_search_input(p, status))
+                    .width(Length::Fill),
+                button(
+                    container(icons::download(
+                        18.0,
+                        if self.view == View::Downloads {
+                            p.accent
+                        } else {
+                            p.text_secondary
+                        },
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fixed(30.0))
+                .height(Length::Fixed(30.0))
+                .padding(0)
+                .style(move |_, status| {
+                    style::icon_button(p, self.view == View::Downloads, status)
+                })
+                .on_press(Message::Navigate(View::Downloads)),
+            ]
+            .spacing(8)
+            .padding([0, 12])
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
+        )
+        .width(Length::FillPortion(2))
+        .height(Length::Fixed(42.0))
+        .align_y(Vertical::Center)
+        .style(move |_| style::search_bar_container(p));
+
+        let center = row![home_btn, search_pill]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fixed(470.0));
+
+        let offline_label = if self.offline_strict {
+            "Offline strict"
+        } else {
+            "Online"
+        };
+        let offline_btn = button(
+            row![
+                icons::shield(
+                    14.0,
+                    if self.offline_strict {
+                        Color::BLACK
+                    } else {
+                        p.text_primary
+                    }
+                ),
+                text(offline_label).size(12),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 14])
+        .style(move |_, status| {
+            if self.offline_strict {
+                style::white_pill_button(status)
+            } else {
+                style::create_pill_button(p, status)
+            }
+        })
+        .on_press(Message::ToggleOfflineStrict);
+
+        let stats_active = self.view == View::Stats;
+        let stats_btn = button(icons::chart(
+            18.0,
+            if stats_active {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, stats_active, status))
+        .on_press(Message::Navigate(View::Stats));
+
+        let blur_btn = button(icons::layers(
+            18.0,
+            if self.performance_mode {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, self.performance_mode, status))
+        .on_press(Message::TogglePerformanceMode);
+
+        let hot_btn = button(icons::refresh(
+            17.0,
+            if self.hot_reload_enabled {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, self.hot_reload_enabled, status))
+        .on_press(Message::ToggleHotReload);
+
+        let tags_btn = button(icons::music(
+            17.0,
+            if self.view == View::TagEditor {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, self.view == View::TagEditor, status))
+        .on_press(Message::Navigate(View::TagEditor));
+
+        let settings_active = self.view == View::Settings;
+        let settings_btn = button(icons::settings(
+            17.0,
+            if settings_active {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, settings_active, status))
+        .on_press(Message::Navigate(View::Settings));
+
+        let uninstall_btn = button(icons::trash(
+            16.0,
+            if self.show_uninstall_view {
+                p.accent
+            } else {
+                p.text_secondary
+            },
+        ))
+        .padding([8, 8])
+        .style(move |_, status| style::icon_button(p, self.show_uninstall_view, status))
+        .on_press(Message::OpenUninstallView);
+
+        let win_controls = row![
+            button(
+                container(icons::minimize(18.0, p.text_secondary))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .style(move |_, status| style::icon_button(p, false, status))
+            .on_press(Message::MinimizeWindow),
+            button(
+                container(icons::maximize(15.0, p.text_secondary))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .style(move |_, status| style::icon_button(p, false, status))
+            .on_press(Message::ToggleMaximizeWindow),
+            button(
+                container(icons::close(17.0, p.text_primary))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .style(|_, status| style::window_close_button(status))
+            .on_press(Message::CloseWindow),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let right = row![
+            offline_btn,
+            stats_btn,
+            tags_btn,
+            settings_btn,
+            blur_btn,
+            hot_btn,
+            uninstall_btn,
+            Space::new().width(6),
+            win_controls,
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let drag_left = mouse_area(container(
+            Space::new().width(Length::Fill).height(Length::Fill),
+        ))
+        .on_press(Message::DragWindow);
+        let drag_right = mouse_area(container(
+            Space::new().width(Length::Fill).height(Length::Fill),
+        ))
+        .on_press(Message::DragWindow);
+
+        row![brand_btn, drag_left, center, drag_right, right]
+            .padding([2, 6])
+            .align_y(Alignment::Center)
+            .height(Length::Fixed(46.0))
+            .into()
+    }
+}

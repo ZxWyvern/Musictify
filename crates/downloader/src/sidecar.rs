@@ -124,13 +124,19 @@ fn quiet_command(binary: &Path) -> Command {
 /// Default per-invocation timeout for `yt-dlp` subprocesses (5 minutes).
 pub const DEFAULT_YTDLP_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Maximum bytes retained per subprocess output stream (`stdout` and `stderr`
+/// independently) before remaining bytes are drained and discarded.
+pub const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+const STREAM_READ_CHUNK_BYTES: usize = 8 * 1024;
+
 /// Runs the `yt-dlp` binary directly with argv execution (no shell) and a
 /// bounded timeout, killing the child process if it stalls.
 pub async fn run_yt_dlp(binary: &Path, args: &YtDlpArgs) -> Result<YtDlpOutput, DownloadError> {
     run_yt_dlp_with_timeout(binary, args, DEFAULT_YTDLP_TIMEOUT).await
 }
 
-/// Runs `yt-dlp` with an explicit execution timeout.
+/// Runs `yt-dlp` with an explicit execution timeout and bounded stream capture.
 pub async fn run_yt_dlp_with_timeout(
     binary: &Path,
     args: &YtDlpArgs,
@@ -138,26 +144,51 @@ pub async fn run_yt_dlp_with_timeout(
 ) -> Result<YtDlpOutput, DownloadError> {
     let argv = args.build();
     let mut cmd = quiet_command(binary);
-    cmd.args(&argv)
-        .stdin(Stdio::null())
+    cmd.args(&argv);
+    run_command_bounded(cmd, timeout, MAX_SUBPROCESS_OUTPUT_BYTES).await
+}
+
+async fn run_command_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<YtDlpOutput, DownloadError> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let child = cmd.spawn()?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| DownloadError::ProcessFailed {
-            code: None,
-            stderr: format!("yt-dlp timed out after {}s", timeout.as_secs()),
-        })??;
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let run_future = async {
+        tokio::try_join!(
+            read_bounded_stream(stdout_pipe, max_output_bytes),
+            read_bounded_stream(stderr_pipe, max_output_bytes),
+            child.wait(),
+        )
+    };
 
-    if !output.status.success() {
+    let ((stdout_bytes, stdout_truncated), (stderr_bytes, stderr_truncated), status) =
+        match tokio::time::timeout(timeout, run_future).await {
+            Ok(res) => res?,
+            Err(_) => {
+                // Ensure the timed-out child is terminated and reaped before returning.
+                let _ = child.kill().await;
+                return Err(DownloadError::ProcessFailed {
+                    code: None,
+                    stderr: format!("yt-dlp timed out after {}s", timeout.as_secs()),
+                });
+            }
+        };
+
+    let stdout = bytes_to_bounded_string(&stdout_bytes, stdout_truncated);
+    let stderr = bytes_to_bounded_string(&stderr_bytes, stderr_truncated);
+
+    if !status.success() {
         return Err(DownloadError::ProcessFailed {
-            code: output.status.code(),
+            code: status.code(),
             stderr,
         });
     }
@@ -165,9 +196,136 @@ pub async fn run_yt_dlp_with_timeout(
     Ok(YtDlpOutput { stdout, stderr })
 }
 
+async fn read_chunk<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    std::future::poll_fn(|cx| {
+        let mut read_buf = tokio::io::ReadBuf::new(buf);
+        match std::pin::Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(read_buf.filled().len())),
+            std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// Reads up to `max_bytes` from `reader` and drains any remaining bytes to EOF so
+/// the child process never blocks or aborts with a broken pipe.
+async fn read_bounded_stream<R>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), std::io::Error>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(mut reader) = reader else {
+        return Ok((Vec::new(), false));
+    };
+
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut chunk = vec![0u8; STREAM_READ_CHUNK_BYTES];
+
+    loop {
+        let n = read_chunk(&mut reader, &mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if captured.len() < max_bytes {
+            let remaining = max_bytes - captured.len();
+            let to_copy = n.min(remaining);
+            captured.extend_from_slice(&chunk[..to_copy]);
+            if to_copy < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+
+    Ok((captured, truncated))
+}
+
+fn bytes_to_bounded_string(bytes: &[u8], truncated: bool) -> String {
+    let slice = if truncated {
+        trim_incomplete_utf8_tail(bytes)
+    } else {
+        bytes
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+/// Trims an incomplete trailing multi-byte UTF-8 sequence created by cutting a
+/// stream at an arbitrary byte limit.
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    if bytes.is_empty() {
+        return bytes;
+    }
+
+    let mut i = bytes.len();
+    let min_start = bytes.len().saturating_sub(3);
+    while i > min_start && (bytes[i - 1] & 0b1100_0000) == 0b1000_0000 {
+        i -= 1;
+    }
+
+    if i == 0 {
+        return bytes;
+    }
+
+    let lead = bytes[i - 1];
+    let expected_len = if lead < 0x80 {
+        1
+    } else if (lead & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (lead & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (lead & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        return bytes;
+    };
+
+    let present_len = bytes.len() - (i - 1);
+    if present_len < expected_len {
+        &bytes[..i - 1]
+    } else {
+        bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustune_sidecar_exec_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    fn write_stub_script(dir: &Path, name: &str, body_windows: &str, _body_unix: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.cmd"));
+        std::fs::write(&path, format!("@echo off\r\n{body_windows}\r\n")).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_stub_script(dir: &Path, name: &str, _body_windows: &str, body_unix: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(format!("{name}.sh"));
+        std::fs::write(&path, format!("#!/bin/sh\n{body_unix}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
 
     #[test]
     fn builds_safe_argv_with_end_of_options_sentinel() {
@@ -192,5 +350,180 @@ mod tests {
     fn rejects_injection_at_builder_construction() {
         let res = YtDlpArgs::new("https://music.youtube.com/watch?v=a;id", "/tmp/music");
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn trims_incomplete_utf8_tail_on_truncation() {
+        let s = "abc🦀";
+        let bytes = s.as_bytes();
+        assert_eq!(bytes.len(), 7);
+        assert_eq!(bytes_to_bounded_string(&bytes[..4], true), "abc");
+        assert_eq!(bytes_to_bounded_string(&bytes[..5], true), "abc");
+        assert_eq!(bytes_to_bounded_string(&bytes[..6], true), "abc");
+        assert_eq!(bytes_to_bounded_string(&bytes[..7], true), "abc🦀");
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_reader_caps_memory_and_drains_reader_to_eof() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+
+        struct ChunkedReader {
+            remaining: usize,
+            chunk_size: usize,
+            total_read: Arc<AtomicUsize>,
+        }
+
+        impl tokio::io::AsyncRead for ChunkedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.remaining == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                let to_write = self.remaining.min(self.chunk_size).min(buf.remaining());
+                let chunk = vec![b'x'; to_write];
+                buf.put_slice(&chunk);
+                self.remaining -= to_write;
+                self.total_read.fetch_add(to_write, Ordering::Relaxed);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let total_payload = 32 * 1024;
+        let total_read = Arc::new(AtomicUsize::new(0));
+        let reader = ChunkedReader {
+            remaining: total_payload,
+            chunk_size: 17,
+            total_read: Arc::clone(&total_read),
+        };
+
+        let (captured, truncated) = read_bounded_stream(Some(reader), 256).await.unwrap();
+
+        assert_eq!(total_read.load(Ordering::Relaxed), total_payload);
+        assert!(truncated);
+        assert_eq!(captured.len(), 256);
+        assert!(captured.iter().all(|&b| b == b'x'));
+    }
+
+    #[tokio::test]
+    async fn run_yt_dlp_with_timeout_captures_output_and_handles_exit_failure() {
+        let dir = temp_dir("exit");
+        let args = YtDlpArgs::new("https://music.youtube.com/watch?v=dQw4w9WgXcQ", &dir).unwrap();
+
+        let ok_bin = write_stub_script(
+            &dir,
+            "ok",
+            "echo ok-stdout\r\necho ok-stderr 1>&2\r\nexit /b 0",
+            "echo ok-stdout\necho ok-stderr >&2\nexit 0",
+        );
+        let out = run_yt_dlp_with_timeout(&ok_bin, &args, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(out.stdout.contains("ok-stdout"));
+        assert!(out.stderr.contains("ok-stderr"));
+
+        let err_bin = write_stub_script(
+            &dir,
+            "fail",
+            "echo bad-stderr 1>&2\r\nexit /b 7",
+            "echo bad-stderr >&2\nexit 7",
+        );
+        let err = run_yt_dlp_with_timeout(&err_bin, &args, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        match err {
+            DownloadError::ProcessFailed { code, stderr } => {
+                assert_eq!(code, Some(7));
+                assert!(stderr.contains("bad-stderr"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_command_bounded_truncates_large_concurrent_stdout_and_stderr() {
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = quiet_command(Path::new("powershell.exe"));
+            c.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Out.Write('a' * 2621440); [Console]::Error.Write('e' * 2621440)",
+            ]);
+            c
+        };
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = quiet_command(Path::new("sh"));
+            c.args([
+                "-c",
+                "head -c 2621440 /dev/zero | tr '\\0' 'a'; head -c 2621440 /dev/zero | tr '\\0' 'e' >&2",
+            ]);
+            c
+        };
+
+        let out = run_command_bounded(cmd, Duration::from_secs(15), MAX_SUBPROCESS_OUTPUT_BYTES)
+            .await
+            .unwrap();
+
+        assert_eq!(out.stdout.len(), MAX_SUBPROCESS_OUTPUT_BYTES);
+        assert_eq!(out.stderr.len(), MAX_SUBPROCESS_OUTPUT_BYTES);
+        assert!(out.stdout.bytes().all(|b| b == b'a'));
+        assert!(out.stderr.bytes().all(|b| b == b'e'));
+    }
+
+    #[tokio::test]
+    async fn run_yt_dlp_with_timeout_kills_stalled_subprocess_on_timeout() {
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = quiet_command(Path::new("powershell.exe"));
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+            c
+        };
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = quiet_command(Path::new("sh"));
+            c.args(["-c", "exec sleep 10"]);
+            c
+        };
+
+        let start = std::time::Instant::now();
+        let err = run_command_bounded(cmd, Duration::from_millis(100), MAX_SUBPROCESS_OUTPUT_BYTES)
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout took too long: {elapsed:?}"
+        );
+        match err {
+            DownloadError::ProcessFailed { code, stderr } => {
+                assert_eq!(code, None);
+                assert!(stderr.contains("timed out"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // Also exercise run_yt_dlp_with_timeout directly against a stub script.
+        let dir = temp_dir("timeout");
+        let slow_bin =
+            write_stub_script(&dir, "slow", "ping -n 11 127.0.0.1 >nul", "exec sleep 10");
+        let args = YtDlpArgs::new("https://music.youtube.com/watch?v=dQw4w9WgXcQ", &dir).unwrap();
+        let err = run_yt_dlp_with_timeout(&slow_bin, &args, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DownloadError::ProcessFailed { code: None, .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

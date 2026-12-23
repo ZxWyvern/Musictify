@@ -16,10 +16,14 @@ pub use db::{LibraryDb, Migration, MIGRATIONS};
 pub use error::LibraryError;
 pub use m3u8::{export_m3u8, match_m3u8_to_library, parse_m3u8, M3u8Entry, M3u8ImportReport};
 pub use metadata::{
-    read_audio_metadata, read_yt_dlp_sidecar_metadata, write_audio_metadata, AudioMetadata,
+    compute_file_content_hash, read_audio_metadata, read_replaygain_tags,
+    read_yt_dlp_sidecar_metadata, write_audio_metadata, AudioMetadata, ReplayGainTags,
 };
 pub use repo::TrackLyrics;
-pub use scanner::{scan_directory, ScanSummary, SUPPORTED_EXTENSIONS};
+pub use scanner::{
+    scan_directory, scan_directory_with_batch_size, ScanSummary, SCANNER_BATCH_SIZE,
+    SUPPORTED_EXTENSIONS,
+};
 
 #[cfg(test)]
 mod tests {

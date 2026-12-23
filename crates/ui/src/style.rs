@@ -44,19 +44,34 @@ pub const RADIUS_PILL: f32 = 999.0;
 // Container styles
 // ---------------------------------------------------------------------------
 
-/// Full-window simple smoked-liquid monochrome backdrop (no neon/purple gradients).
-pub fn ambient_backdrop(p: &Palette, _ambient: Color, performance_mode: bool) -> container::Style {
+/// Full-window ambient backdrop tinted smoothly by the active cover color
+/// and darkened by a WCAG contrast-safe scrim (`scrim_alpha`).
+pub fn ambient_backdrop(
+    p: &Palette,
+    ambient: Color,
+    scrim_alpha: f32,
+    performance_mode: bool,
+) -> container::Style {
     let background = if performance_mode {
         Background::Color(p.perf_bg)
     } else {
+        let keep = (1.0 - scrim_alpha.clamp(0.35, 0.92)).max(0.08);
+        let pool = Color::from_rgb(
+            (0.045 + ambient.r * keep * 0.65).clamp(0.04, 0.35),
+            (0.048 + ambient.g * keep * 0.65).clamp(0.04, 0.35),
+            (0.056 + ambient.b * keep * 0.65).clamp(0.05, 0.38),
+        );
+        let mist = Color::from_rgb(
+            (0.042 + ambient.r * keep * 0.32).clamp(0.035, 0.24),
+            (0.045 + ambient.g * keep * 0.32).clamp(0.035, 0.24),
+            (0.052 + ambient.b * keep * 0.32).clamp(0.045, 0.26),
+        );
         let deep = Color::from_rgb(0.043, 0.045, 0.052); // #0B0B0D
-        let pool = Color::from_rgb(0.115, 0.122, 0.138); // #1D1F23 subtle liquid light
-        let mist = Color::from_rgb(0.072, 0.076, 0.086); // #121316
         let grad = gradient::Linear::new(Radians(2.55))
             .add_stop(0.0, pool)
-            .add_stop(0.42, mist)
-            .add_stop(0.78, deep)
-            .add_stop(1.0, Color::from_rgb(0.086, 0.090, 0.102));
+            .add_stop(0.45, mist)
+            .add_stop(0.82, deep)
+            .add_stop(1.0, Color::from_rgb(0.070, 0.074, 0.084));
         Background::Gradient(grad.into())
     };
     container::Style {
