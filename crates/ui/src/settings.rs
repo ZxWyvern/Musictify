@@ -220,9 +220,19 @@ mod tests {
             Some(song.as_path())
         );
 
-        let moved_abs = "C:/OldVersion/rustune-v0.1.1/downloads/song.m4a";
+        let moved_abs = dir
+            .path()
+            .join("old-version")
+            .join("rustune-v0.1.1")
+            .join("downloads")
+            .join("song.m4a");
+        let moved_abs_str = moved_abs.to_string_lossy();
         assert_eq!(
-            resolve_track_path(moved_abs, std::slice::from_ref(&roots[1].join("album"))).as_deref(),
+            resolve_track_path(
+                &moved_abs_str,
+                std::slice::from_ref(&roots[1].join("album"))
+            )
+            .as_deref(),
             Some(song.as_path())
         );
     }
