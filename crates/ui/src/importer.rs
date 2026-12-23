@@ -304,6 +304,19 @@ pub fn run_import(
     playlist_name: Option<String>,
     progress: ImportProgressHandle,
 ) -> Result<ImportReport, String> {
+    run_import_with_cookies(binary, raw_url, output_dir, playlist_name, None, progress)
+}
+
+/// Runs `yt-dlp` with an optional ephemeral Netscape cookie file for
+/// experimental YouTube Music playlist sync (`F-17`/`F-18`).
+pub fn run_import_with_cookies(
+    binary: PathBuf,
+    raw_url: String,
+    output_dir: PathBuf,
+    playlist_name: Option<String>,
+    cookies_file: Option<&Path>,
+    progress: ImportProgressHandle,
+) -> Result<ImportReport, String> {
     let validated = validate_youtube_url(raw_url.trim()).map_err(|e| {
         let message = format!("Invalid YouTube URL: {e}");
         progress.record_error(None, &message);
@@ -317,7 +330,18 @@ pub fn run_import(
         return Err(message);
     }
 
-    let args = build_import_args(validated.as_str(), &output_dir, is_playlist);
+    let mut args = build_import_args(validated.as_str(), &output_dir, is_playlist);
+    if let Some(cookie_path) = cookies_file {
+        if let Some(sentinel_pos) = args.iter().position(|a| a == "--") {
+            args.splice(
+                sentinel_pos..sentinel_pos,
+                [
+                    "--cookies".to_string(),
+                    cookie_path.to_string_lossy().into_owned(),
+                ],
+            );
+        }
+    }
     let mut child = match quiet_command(&binary)
         .args(&args)
         .stdin(Stdio::null())

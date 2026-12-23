@@ -31,8 +31,9 @@ use rustune_library::{
     export_m3u8, export_musicbak, import_musicbak, match_m3u8_to_library, parse_m3u8,
     read_audio_metadata, scan_directory, write_audio_metadata, AudioMetadata, LibraryDb,
 };
-use rustune_platform::TrayState;
-use rustune_stats::{compute_summary, is_valid_scrobble};
+use rustune_platform::{SystemKeyringStore, TrayState};
+use rustune_stats::{compute_patterns, compute_summary, is_valid_scrobble, top_tracks};
+use rustune_sync::{YtMusicSync, EXPERIMENTAL_COOKIE_AUTH_WARNING, SESSION_COOKIES_KEY};
 
 use crate::gui_helpers::{
     format_duration_ms, monogram, now_epoch_ms, shuffle_queue_preserving_current,
@@ -167,6 +168,10 @@ pub enum Message {
     BackupPathChanged(String),
     ExportMusicbakBackup,
     RestoreMusicbakBackup,
+    CookieInputChanged(String),
+    SaveYtMusicCookies,
+    ClearYtMusicCookies,
+    SyncYtMusicWithSession,
 }
 
 /// Root Iced application state.
@@ -248,6 +253,9 @@ pub struct RustuneApp {
     bulk_genre_input: String,
     m3u8_path_input: String,
     backup_path_input: String,
+    cookie_input: String,
+    yt_music_session_active: bool,
+    yt_music_sync_status: Option<String>,
 }
 
 impl Default for RustuneApp {
@@ -383,6 +391,10 @@ impl RustuneApp {
             .to_string_lossy()
             .into_owned();
 
+        let yt_music_session_active = YtMusicSync::new(Box::new(SystemKeyringStore::default()))
+            .has_session()
+            .unwrap_or(false);
+
         Self {
             paths,
             db,
@@ -467,6 +479,9 @@ impl RustuneApp {
             bulk_genre_input: String::new(),
             m3u8_path_input: m3u8_default,
             backup_path_input: backup_default,
+            cookie_input: String::new(),
+            yt_music_session_active,
+            yt_music_sync_status: None,
         }
     }
 
@@ -2045,6 +2060,122 @@ impl RustuneApp {
                         self.status_message = format!("Backup restore failed: {err}");
                     }
                 }
+            }
+            Message::CookieInputChanged(val) => {
+                self.cookie_input = val;
+            }
+            Message::SaveYtMusicCookies => {
+                let raw = self.cookie_input.trim().to_string();
+                let sync = YtMusicSync::new(Box::new(SystemKeyringStore::default()));
+                match sync.store_session_cookies(&raw) {
+                    Ok(()) => {
+                        self.cookie_input.clear();
+                        self.yt_music_session_active = true;
+                        let msg =
+                            "Stored scoped YT Music session cookies in OS Keyring.".to_string();
+                        self.yt_music_sync_status = Some(msg.clone());
+                        self.status_message = msg;
+                    }
+                    Err(err) => {
+                        let msg = format!("Could not store cookies in OS Keyring: {err}");
+                        self.yt_music_sync_status = Some(msg.clone());
+                        self.status_message = msg;
+                    }
+                }
+            }
+            Message::ClearYtMusicCookies => {
+                let sync = YtMusicSync::new(Box::new(SystemKeyringStore::default()));
+                match sync.clear_session() {
+                    Ok(()) => {
+                        self.yt_music_session_active = false;
+                        let msg = "Cleared YT Music session from OS Keyring.".to_string();
+                        self.yt_music_sync_status = Some(msg.clone());
+                        self.status_message = msg;
+                    }
+                    Err(err) => {
+                        let msg = format!("Could not clear OS Keyring session: {err}");
+                        self.yt_music_sync_status = Some(msg.clone());
+                        self.status_message = msg;
+                    }
+                }
+            }
+            Message::SyncYtMusicWithSession => {
+                if self.is_importing || self.offline_strict || !self.consent_accepted {
+                    self.yt_music_sync_status = Some(
+                        "Turn off Offline strict and accept notice before syncing.".to_string(),
+                    );
+                    return Task::none();
+                }
+                let raw_url = self.url_input.trim().to_string();
+                if let Err(err) = validate_youtube_url(&raw_url) {
+                    self.yt_music_sync_status =
+                        Some(format!("Enter a valid YT Music playlist URL first: {err}"));
+                    return Task::none();
+                }
+                let keyring = SystemKeyringStore::default();
+                let Ok(Some(cookies)) =
+                    rustune_core::SecretStore::get_secret(&keyring, SESSION_COOKIES_KEY)
+                else {
+                    self.yt_music_sync_status =
+                        Some("No YT Music session found in OS Keyring.".to_string());
+                    return Task::none();
+                };
+
+                let out_dir = if self.import_output_dir.trim().is_empty() {
+                    self.paths.downloads_dir.clone()
+                } else {
+                    settings::normalize_root(Path::new(self.import_output_dir.trim()))
+                };
+                let pl_name = {
+                    let trimmed = self.import_playlist_name.trim();
+                    if trimmed.is_empty() {
+                        Some("YT Music Sync".to_string())
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                };
+                let existing_bin = self
+                    .yt_dlp_path
+                    .clone()
+                    .or_else(|| importer::find_yt_dlp_in(&self.paths.bin_dir));
+                let bin_dir = self.paths.bin_dir.clone();
+                let progress = ImportProgressHandle::new();
+                self.import_progress = Some(progress.clone());
+                self.import_items.clear();
+                self.is_importing = true;
+                self.yt_music_sync_status =
+                    Some("Syncing YT Music playlist with OS Keyring session...".to_string());
+
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let binary = match existing_bin {
+                                Some(path) => path,
+                                None => {
+                                    importer::install_or_update_yt_dlp_in(&bin_dir, false, true)?
+                                        .binary_path
+                                }
+                            };
+                            let temp_cookie = std::env::temp_dir()
+                                .join(format!("rustune-ytm-{}.txt", now_epoch_ms()));
+                            std::fs::write(&temp_cookie, cookies)
+                                .map_err(|e| format!("Failed to stage session cookie: {e}"))?;
+                            let res = importer::run_import_with_cookies(
+                                binary,
+                                raw_url,
+                                out_dir,
+                                pl_name,
+                                Some(&temp_cookie),
+                                progress,
+                            );
+                            let _ = std::fs::remove_file(&temp_cookie);
+                            res
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Sync task failed: {e}")))
+                    },
+                    Message::ImportFinished,
+                );
             }
             Message::CancelDelete => {
                 self.pending_delete = None;
@@ -3776,7 +3907,24 @@ impl RustuneApp {
     fn view_stats(&self) -> Element<'_, Message> {
         let p = &self.palette;
         let events = self.db.list_play_events(500).unwrap_or_default();
-        let summary = compute_summary(&events, now_epoch_ms());
+        let now_ms = now_epoch_ms();
+        let summary = compute_summary(&events, now_ms);
+        let patterns = compute_patterns(&events, now_ms);
+        let top_tr = top_tracks(&events, 5);
+        let mut artist_totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for ev in &events {
+            if is_valid_scrobble(ev.listened_ms, ev.duration_ms) {
+                let entry = artist_totals.entry(ev.artist.clone()).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += ev.listened_ms;
+            }
+        }
+        let mut top_art: Vec<(String, u64, u64)> = artist_totals
+            .into_iter()
+            .map(|(name, (plays, ms))| (name, plays, ms))
+            .collect();
+        top_art.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        top_art.truncate(5);
 
         let lead = container(
             column![
@@ -3891,15 +4039,130 @@ impl RustuneApp {
         .width(Length::Fill)
         .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.045)));
 
-        column![
-            text("Listening").size(24).color(p.text_primary),
-            row![lead, breakdown].spacing(28).align_y(Alignment::Start),
-            path_card,
-            text("Stored locally in your database. Zero telemetry.")
-                .size(12)
-                .color(p.text_tertiary),
+        let streak_card = container(
+            row![
+                column![
+                    text("Current Streak").size(11).color(p.text_tertiary),
+                    text(format!("{} day(s)", patterns.current_streak_days))
+                        .size(16)
+                        .color(p.accent),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                column![
+                    text("Longest Streak").size(11).color(p.text_tertiary),
+                    text(format!("{} day(s)", patterns.longest_streak_days))
+                        .size(16)
+                        .color(p.text_primary),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                column![
+                    text("Peak Listening Hour (UTC)")
+                        .size(11)
+                        .color(p.text_tertiary),
+                    text(
+                        patterns
+                            .peak_hour_utc
+                            .map(|h| format!("{h:02}:00 UTC"))
+                            .unwrap_or_else(|| "—".to_string())
+                    )
+                    .size(16)
+                    .color(p.text_primary),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(12),
+        )
+        .padding([14, 18])
+        .width(Length::Fill)
+        .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.045)));
+
+        let mut top_artists_col =
+            column![text("Top Artists").size(14).color(p.text_primary)].spacing(6);
+        if top_art.is_empty() {
+            top_artists_col =
+                top_artists_col.push(text("No plays yet.").size(12).color(p.text_tertiary));
+        } else {
+            for (idx, (name, play_count, listened_ms)) in top_art.iter().enumerate() {
+                top_artists_col = top_artists_col.push(
+                    row![
+                        text(format!("{}. {}", idx + 1, name))
+                            .size(12)
+                            .color(p.text_primary)
+                            .width(Length::Fill),
+                        text(format!(
+                            "{play_count} plays · {}",
+                            format_duration_ms(*listened_ms)
+                        ))
+                        .size(11)
+                        .color(p.text_secondary),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        let mut top_tracks_col =
+            column![text("Top Tracks").size(14).color(p.text_primary)].spacing(6);
+        if top_tr.is_empty() {
+            top_tracks_col =
+                top_tracks_col.push(text("No plays yet.").size(12).color(p.text_tertiary));
+        } else {
+            for (idx, t) in top_tr.iter().enumerate() {
+                let title = self
+                    .tracks
+                    .iter()
+                    .find(|tr| tr.id == t.track_id)
+                    .map(|tr| tr.title.as_str())
+                    .unwrap_or(t.track_id.as_str());
+                top_tracks_col = top_tracks_col.push(
+                    row![
+                        text(format!("{}. {}", idx + 1, title))
+                            .size(12)
+                            .color(p.text_primary)
+                            .width(Length::Fill),
+                        text(format!(
+                            "{} plays · {}",
+                            t.play_count,
+                            format_duration_ms(t.total_listened_ms)
+                        ))
+                        .size(11)
+                        .color(p.text_secondary),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        let charts_row = row![
+            container(top_artists_col)
+                .padding([14, 16])
+                .width(Length::Fill)
+                .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
+            container(top_tracks_col)
+                .padding([14, 16])
+                .width(Length::Fill)
+                .style(move |_| style::callout_surface(p, Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
         ]
-        .spacing(16)
+        .spacing(12);
+
+        scrollable(
+            column![
+                text("Listening").size(24).color(p.text_primary),
+                row![lead, breakdown].spacing(28).align_y(Alignment::Start),
+                streak_card,
+                charts_row,
+                path_card,
+                text("Stored locally in your database. Zero telemetry.")
+                    .size(12)
+                    .color(p.text_tertiary),
+            ]
+            .spacing(16),
+        )
+        .height(Length::Fill)
+        .style(move |_, status| style::quiet_scrollable(p, status))
         .into()
     }
 
@@ -4195,6 +4458,65 @@ impl RustuneApp {
             .spacing(8)
             .align_y(Alignment::Center),
         );
+
+        // Experimental YT Music Cookie Auth & Playlist Sync (F-17, F-18).
+        content = content.push(rule::horizontal(1).style(move |_| style::hairline_rule(p)));
+        let session_badge = if self.yt_music_session_active {
+            "Session active (OS Keyring)"
+        } else {
+            "No session stored"
+        };
+        content = content.push(
+            row![
+                text("YT Music Sync (Experimental)")
+                    .size(14)
+                    .color(p.text_primary),
+                Space::new().width(Length::Fill),
+                text(session_badge)
+                    .size(11)
+                    .color(if self.yt_music_session_active {
+                        style::STATUS_OK
+                    } else {
+                        p.text_tertiary
+                    }),
+            ]
+            .align_y(Alignment::Center),
+        );
+        content = content.push(
+            text(EXPERIMENTAL_COOKIE_AUTH_WARNING)
+                .size(11)
+                .color(p.text_secondary),
+        );
+        content = content.push(
+            row![
+                text_input(
+                    "Paste Netscape cookies.txt or Cookie header (scoped to YouTube only)...",
+                    &self.cookie_input,
+                )
+                .on_input(Message::CookieInputChanged)
+                .padding([8, 12])
+                .size(12)
+                .style(move |_, status| style::text_field(p, status))
+                .width(Length::Fill),
+                button(text("Save to Keyring").size(11))
+                    .padding([8, 12])
+                    .style(move |_, status| style::create_pill_button(p, status))
+                    .on_press(Message::SaveYtMusicCookies),
+                button(text("Sync Playlist").size(11))
+                    .padding([8, 12])
+                    .style(move |_, status| style::accent_button(p, status))
+                    .on_press(Message::SyncYtMusicWithSession),
+                button(text("Clear").size(11).color(p.text_secondary))
+                    .padding([8, 12])
+                    .style(move |_, status| style::icon_button(p, false, status))
+                    .on_press(Message::ClearYtMusicCookies),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+        if let Some(sync_msg) = &self.yt_music_sync_status {
+            content = content.push(text(sync_msg).size(11).color(p.text_secondary));
+        }
 
         // Persistent download queue (F-13).
         content = content.push(rule::horizontal(1).style(move |_| style::hairline_rule(p)));
