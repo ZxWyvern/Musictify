@@ -24,7 +24,6 @@ thiserror = "2"
 anyhow = "1"
 
 # Time & identifiers
-chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Async runtime & CLI
@@ -32,12 +31,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "ti
 clap = { version = "4", features = ["derive"] }
 
 # Storage & indexing
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 rayon = "1"
 walkdir = "2"
 
 # Audio
-ringbuf = "0.4"
+ringbuf = "0.5"
 
 # Security & URL handling
 sha2 = "0.10"
