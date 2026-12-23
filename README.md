@@ -10,13 +10,16 @@ Play, organize, search, and analyze your local music collection completely offli
 
 ## What Works Right Now (`v0.1.0`)
 
-- **3-Panel Glassmorphism GUI (`iced 0.14`)** — Left sidebar, virtualized-ready main stage, and bottom Now Playing bar via `rustune-gui`.
-- **Isolated Audio Engine (`symphonia 0.6` + optional `cpal 0.18`)** — Lock-free ring buffer (`ringbuf`), queue manager, and dedicated `PlaybackThread` with zero `tokio` dependency inside `rustune-audio`.
-- **Rich Local Metadata (`lofty 0.26`)** — Parallel folder scanning with normalized tags including `genre`.
-- **SQLite WAL + FTS5 Library (migrations v1–v2)** — Fast prefix search across tracks, artists, and albums with safe, versioned schema migrations.
-- **Verified `yt-dlp` Sidecar & 3-Parallel Queue** — `SidecarManager` with explicit consent gate, strict URL allowlisting, safe filename sanitization, SHA-256 verification, and persistent download queue.
-- **Portable Playlists & Backups** — Export/import `.m3u8` playlists and full `.musicbak` library backup/restore bundles.
-- **Listening Analytics & Smart Shuffle** — Local play history, time summaries, top charts, **Listening Clock** (24h UTC activity histogram), **Daily Streak**, and artist-separated Smart Shuffle.
+- **Liquid-glass GUI (`iced 0.14`)** — Frameless window with a custom title bar, translucent borderless panels, SVG icons, and a three-region layout: Your Library, main stage, and a toggleable Queue, plus a floating player bar. Run with `rustune-gui`.
+- **Theme hot reload** — Toggle *Hot reload* in the top bar to create `rustune_theme.json`. Colors, glass opacity, and corner radii update live on save. Invalid edits are reported and the last valid theme stays active.
+- **Hi-Fi audio path (`symphonia 0.6` + `cpal 0.18`)** — Lock-free ring buffer, dedicated `PlaybackThread`, 4-point Hermite resampling when the track rate differs from the output device (bit-matched passthrough otherwise), per-sample smoothed perceptual volume, click-free pause, instant flush on seek, and underrun telemetry on the *Listening* page. `rustune-audio` has zero `tokio` dependency.
+- **Queue and playback** — Live seek bar, auto-advance with Off/All/One repeat, drag-and-drop queue reordering, and smart shuffle.
+- **Playlists** — Create, rename, delete, open to see the tracks, play a whole playlist or a single track, and remove tracks. Deleting a track from Search removes it from the library, every playlist, and play history. Audio files on disk are never deleted. Destructive actions need a second confirm click.
+- **Rich local metadata (`lofty 0.26`)** — Parallel folder scanning with normalized tags including `genre`. Supports `mp3`, `flac`, `opus`, `m4a`, `ogg`, and `webm`.
+- **SQLite WAL + FTS5 library (migrations v1-v2)** — Fast prefix search across tracks, artists, and albums with safe, versioned schema migrations.
+- **YouTube import via verified `yt-dlp` sidecar** — Paste a track or playlist URL on the Downloads page. Rustune can download `yt-dlp` from official GitHub Releases, verify it against `SHA2-256SUMS`, keep a `.bak` for rollback, and update it later. Audio is saved as `m4a` by video ID, and titles, artists, and durations are read from `yt-dlp` metadata. Needs explicit consent and Offline Strict turned off. No `ffmpeg` required.
+- **Portable playlists & backups** — Export/import `.m3u8` playlists and full `.musicbak` library backup/restore bundles (CLI).
+- **Listening analytics & smart shuffle** — Local play history, time summaries, top charts, **Listening Clock** (24h UTC activity histogram), **Daily Streak**, and artist-separated Smart Shuffle.
 - **Developer & Agent Skills** — 7 specialized guides bundled in [`.agents/skills/`](.agents/skills/) (`rustune-master`, `rust-best-practices`, `implement-and-optimize-realtime-audio`, `frontend-design`, `systematic-debugging`, `brainstorming`, `caveman`).
 
 ---
@@ -31,9 +34,18 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Launch the 3-panel Glassmorphism GUI with hardware audio
+# Launch the liquid-glass GUI with hardware audio
 cargo run -p rustune-ui --features "gui,hardware-audio" --bin rustune-gui
 ```
+
+### Importing from YouTube (optional)
+
+1. Open **Downloads** (the download icon in the search bar) and accept the personal archiving notice.
+2. Turn **Offline strict** off in the top bar. It is on by default and blocks all network access.
+3. Click **Install yt-dlp** (or just import and it installs on first use). The binary is verified against the official `SHA2-256SUMS` and stored in `rustune_bin/`, which is git-ignored.
+4. Paste a clean track or playlist URL such as `https://music.youtube.com/playlist?list=...`. URLs containing `&` are rejected by the strict validator.
+
+Downloads go to `downloads/` and are indexed automatically.
 
 ### CLI Commands (`rustune`)
 
