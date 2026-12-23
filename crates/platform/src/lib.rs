@@ -1,4 +1,4 @@
-//! `musictify-platform` — OS keyring, media transport controls, and tray state.
+//! `rustune-platform` — OS keyring, media transport controls, and tray state.
 
 pub mod keyring;
 pub mod media;

@@ -1,4 +1,4 @@
-//! Core domain models, error types, traits, and metadata normalizers for Musictify.
+//! Core domain models, error types, traits, and metadata normalizers for Rustune.
 //!
 //! This crate is intentionally free of UI, async runtime, database, audio, and
 //! platform/network dependencies.

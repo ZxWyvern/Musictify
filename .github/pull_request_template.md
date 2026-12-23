@@ -12,8 +12,8 @@ Related issue(s): #
 - [ ] Security / dependency update
 
 ## Architecture & Invariants Checklist
-- [ ] **Dependency rule**: `musictify-core`, `musictify-audio`, and `musictify-library` do NOT depend on `musictify-ui`.
-- [ ] **Audio thread isolation**: `musictify-audio` does NOT depend on `tokio` and never performs DB/network I/O on the audio callback thread.
+- [ ] **Dependency rule**: `rustune-core`, `rustune-audio`, and `rustune-library` do NOT depend on `rustune-ui`.
+- [ ] **Audio thread isolation**: `rustune-audio` does NOT depend on `tokio` and never performs DB/network I/O on the audio callback thread.
 - [ ] **Security & privacy**:
   - [ ] No `sh -c` or `cmd /C` shell invocation (direct `Command::new(...).args(...)` only).
   - [ ] No plaintext secrets; credentials go through OS Keyring (`SecretStore`) only.

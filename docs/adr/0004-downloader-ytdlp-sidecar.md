@@ -6,7 +6,7 @@
 
 ## Context
 
-YouTube frequently rotates stream signatures and cipher logic. A pure-Rust YouTube extractor breaks regularly and requires releasing a new Musictify binary every time YouTube changes. At the same time, bundling `yt-dlp` directly in the repository or installer increases legal exposure (`R-08`).
+YouTube frequently rotates stream signatures and cipher logic. A pure-Rust YouTube extractor breaks regularly and requires releasing a new Rustune binary every time YouTube changes. At the same time, bundling `yt-dlp` directly in the repository or installer increases legal exposure (`R-08`).
 
 ## Decision
 

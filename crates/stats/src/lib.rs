@@ -1,4 +1,4 @@
-//! Listening analytics, scrobble validation, and Smart Shuffle for Musictify.
+//! Listening analytics, scrobble validation, and Smart Shuffle for Rustune.
 
 pub mod scrobble;
 pub mod shuffle;

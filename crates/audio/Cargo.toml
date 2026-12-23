@@ -1,12 +1,12 @@
 [package]
-name = "musictify-audio"
+name = "rustune-audio"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Lock-free PCM ring buffer, playback queue manager, and headless-safe audio engine for Musictify."
+description = "Lock-free PCM ring buffer, playback queue manager, and headless-safe audio engine for Rustune."
 
 [dependencies]
-musictify-core = { workspace = true }
+rustune-core = { workspace = true }
 ringbuf = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

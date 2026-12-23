@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use musictify_core::normalizer::split_artists;
-use musictify_core::{
+use rusqlite::{params, Connection};
+use rustune_core::normalizer::split_artists;
+use rustune_core::{
     CoreError, CoreResult, DownloadItem, LibraryStore, PlayEvent, Playlist, PlaylistSource, Track,
 };
-use rusqlite::{params, Connection};
 
 use crate::db::LibraryDb;
 use crate::error::LibraryError;

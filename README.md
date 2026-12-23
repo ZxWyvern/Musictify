@@ -1,4 +1,4 @@
-# Musictify
+# Rustune
 
 An **offline-first**, Spotify-style desktop music player with **glassmorphism** aesthetics, built in **Rust**.
 
@@ -13,7 +13,7 @@ Play, organize, search, and analyze your local music collection completely offli
 Downloading content from YouTube may violate YouTube's Terms of Service and applicable copyright laws in some jurisdictions.
 
 - The optional downloader feature is intended strictly for **personal archiving of content you have the right to download**.
-- Musictify does **not** promote free music piracy and provides **no** redistribution, file-sharing, or server features.
+- Rustune does **not** promote free music piracy and provides **no** redistribution, file-sharing, or server features.
 - The `yt-dlp` binary is **never bundled** in this repository or its installers. It is downloaded from official GitHub Releases only after you explicitly accept the first-run consent dialog and is verified with `SHA-256`.
 - **Offline Strict mode** disables all outbound network access.
 - Users are solely responsible for complying with laws and terms of service in their jurisdiction.
@@ -26,18 +26,18 @@ Pre-release / unsigned Windows builds may trigger a **Windows Defender SmartScre
 
 ## Architecture Overview
 
-Musictify is organized as an **8-crate Cargo workspace** keeping the core portable and isolating real-time audio from UI and async I/O:
+Rustune is organized as an **8-crate Cargo workspace** keeping the core portable and isolating real-time audio from UI and async I/O:
 
 | Crate | Purpose |
 | --- | --- |
-| `musictify-core` | Domain models, shared traits, configuration, error types |
-| `musictify-audio` | Lock-free ring buffer (`ringbuf`), queue manager, playback engine (**no `tokio`**) |
-| `musictify-library` | SQLite (`rusqlite` + WAL + FTS5), safe migrations, parallel scanner, metadata normalizer |
-| `musictify-downloader` | `yt-dlp` sidecar manager, strict URL validator, filename sanitizer, persistent queue |
-| `musictify-sync` | Experimental YT Music cookie auth & incremental playlist sync |
-| `musictify-stats` | Local play history, time summaries, top charts, Smart Shuffle |
-| `musictify-platform` | OS media keys (SMTC/MPRIS), tray, OS Keyring (zero plaintext fallback) |
-| `musictify-ui` | Desktop application & `musictify` MVP CLI binary |
+| `rustune-core` | Domain models, shared traits, configuration, error types |
+| `rustune-audio` | Lock-free ring buffer (`ringbuf`), queue manager, playback engine (**no `tokio`**) |
+| `rustune-library` | SQLite (`rusqlite` + WAL + FTS5), safe migrations, parallel scanner, metadata normalizer |
+| `rustune-downloader` | `yt-dlp` sidecar manager, strict URL validator, filename sanitizer, persistent queue |
+| `rustune-sync` | Experimental YT Music cookie auth & incremental playlist sync |
+| `rustune-stats` | Local play history, time summaries, top charts, Smart Shuffle |
+| `rustune-platform` | OS media keys (SMTC/MPRIS), tray, OS Keyring (zero plaintext fallback) |
+| `rustune-ui` | Desktop application & `rustune` MVP CLI binary |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`CONTEXT.md`](CONTEXT.md) for diagrams and enforced invariants.
 
@@ -54,22 +54,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Inspect runtime status, glassmorphism/WCAG defaults & security guardrails
-cargo run -p musictify-ui --bin musictify -- doctor
+cargo run -p rustune-ui --bin rustune -- doctor
 
 # Scan a local music folder into SQLite (WAL + FTS5)
-cargo run -p musictify-ui --bin musictify -- scan --root ./music --db ./library.db
+cargo run -p rustune-ui --bin rustune -- scan --root ./music --db ./library.db
 
 # Instant FTS5 prefix search
-cargo run -p musictify-ui --bin musictify -- search --db ./library.db --query "lofi"
+cargo run -p rustune-ui --bin rustune -- search --db ./library.db --query "lofi"
 
 # View local listening statistics
-cargo run -p musictify-ui --bin musictify -- stats --db ./library.db
+cargo run -p rustune-ui --bin rustune -- stats --db ./library.db
 
 # Generate a Smart Shuffle order (artist separation default = 3)
-cargo run -p musictify-ui --bin musictify -- shuffle --db ./library.db --min-sep 3 --seed 42
+cargo run -p rustune-ui --bin rustune -- shuffle --db ./library.db --min-sep 3 --seed 42
 
 # Validate a YouTube / YouTube Music URL and preview its sanitized filename
-cargo run -p musictify-ui --bin musictify -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+cargo run -p rustune-ui --bin rustune -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
 ```
 
 ---

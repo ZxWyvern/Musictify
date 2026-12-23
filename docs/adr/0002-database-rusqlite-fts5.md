@@ -6,7 +6,7 @@
 
 ## Context
 
-Musictify needs a fast, embedded, single-file local database (`library.db`) supporting 15,000+ tracks, instant prefix search (`< 20 ms` target / `< 50 ms` pass), concurrent reads/writes while downloading, and safe transactional migrations without requiring a server or external dependencies. The two main Rust options are `sqlx` (async) and `rusqlite` (synchronous C binding).
+Rustune needs a fast, embedded, single-file local database (`library.db`) supporting 15,000+ tracks, instant prefix search (`< 20 ms` target / `< 50 ms` pass), concurrent reads/writes while downloading, and safe transactional migrations without requiring a server or external dependencies. The two main Rust options are `sqlx` (async) and `rusqlite` (synchronous C binding).
 
 ## Decision
 
@@ -21,5 +21,5 @@ Use **`rusqlite`** (with bundled SQLite + FTS5 enabled) configured with:
 
 ## Consequences
 
-- **Positive:** Zero async runtime coupling inside `musictify-library`; simpler FTS5 and PRAGMA configuration; deterministic, fast local queries; easy temporary database integration testing in CI.
+- **Positive:** Zero async runtime coupling inside `rustune-library`; simpler FTS5 and PRAGMA configuration; deterministic, fast local queries; easy temporary database integration testing in CI.
 - **Negative:** Blocking calls must be dispatched away from the UI/async hot path (e.g. `spawn_blocking` or dedicated worker) when queried from `tokio`.

@@ -1960,94 +1960,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "musictify-audio"
-version = "0.1.0"
-dependencies = [
- "musictify-core",
- "ringbuf",
- "serde",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "musictify-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "musictify-downloader"
-version = "0.1.0"
-dependencies = [
- "hex",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "musictify-library"
-version = "0.1.0"
-dependencies = [
- "musictify-core",
- "rayon",
- "rusqlite",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "uuid",
- "walkdir",
-]
-
-[[package]]
-name = "musictify-platform"
-version = "0.1.0"
-dependencies = [
- "musictify-core",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "musictify-stats"
-version = "0.1.0"
-dependencies = [
- "musictify-core",
-]
-
-[[package]]
-name = "musictify-sync"
-version = "0.1.0"
-dependencies = [
- "musictify-core",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "musictify-ui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "iced",
- "musictify-audio",
- "musictify-core",
- "musictify-downloader",
- "musictify-library",
- "musictify-platform",
- "musictify-stats",
- "musictify-sync",
- "serde",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "naga"
 version = "27.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2920,6 +2832,94 @@ dependencies = [
  "libc",
  "linux-raw-sys 0.12.1",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "rustune-audio"
+version = "0.1.0"
+dependencies = [
+ "ringbuf",
+ "rustune-core",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "rustune-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rustune-downloader"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rustune-library"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "rusqlite",
+ "rustune-core",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "rustune-platform"
+version = "0.1.0"
+dependencies = [
+ "rustune-core",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "rustune-stats"
+version = "0.1.0"
+dependencies = [
+ "rustune-core",
+]
+
+[[package]]
+name = "rustune-sync"
+version = "0.1.0"
+dependencies = [
+ "rustune-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rustune-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "iced",
+ "rustune-audio",
+ "rustune-core",
+ "rustune-downloader",
+ "rustune-library",
+ "rustune-platform",
+ "rustune-stats",
+ "rustune-sync",
+ "serde",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

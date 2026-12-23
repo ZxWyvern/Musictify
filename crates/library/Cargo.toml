@@ -1,11 +1,11 @@
 [package]
-name = "musictify-library"
+name = "rustune-library"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
 [dependencies]
-musictify-core.workspace = true
+rustune-core.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true

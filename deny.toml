@@ -1,4 +1,4 @@
-# cargo-deny v2 configuration for Musictify (MIT License)
+# cargo-deny v2 configuration for Rustune (MIT License)
 # Run locally with: cargo deny check
 
 [graph]

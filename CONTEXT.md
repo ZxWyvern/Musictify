@@ -1,11 +1,11 @@
-# Musictify — Project Context (`CONTEXT.md`)
+# Rustune — Project Context (`CONTEXT.md`)
 
 > Concise, high-signal project context for human contributors and AI agents.
 > Source of truth: [PRD v2.1](docs/prd/PRD_v2.1.md) · License: [MIT](LICENSE) (Copyright © 2026 ZxWyvern / Schreina / Pandu).
 
 ## 1. Product Vision & Principles
 
-**Musictify** is an **offline-first**, Spotify-inspired desktop music player with **glassmorphism** aesthetics, written in **Rust**. Target platform is **Windows 11** (Linux follows after `v1.0`; macOS later).
+**Rustune** is an **offline-first**, Spotify-inspired desktop music player with **glassmorphism** aesthetics, written in **Rust**. Target platform is **Windows 11** (Linux follows after `v1.0`; macOS later).
 
 - **Offline first:** Every core feature (playback, library management, search, stats, Smart Shuffle) works with zero network access.
 - **User owns the data:** Open local formats (`SQLite`, `.m3u8`, `.json`, `.musicbak`), zero telemetry, no project-owned accounts or servers.
@@ -19,20 +19,20 @@ Non-goals before `v1.0`: streaming/online catalog service, redistribution/sharin
 
 | Crate | Package Name | Responsibility |
 | --- | --- | --- |
-| `crates/core` | `musictify-core` | Domain models, shared traits, configuration, error types (`CoreError`) |
-| `crates/audio` | `musictify-audio` | Decoder, output, lock-free ring buffer, queue manager, gapless, seek, ReplayGain |
-| `crates/library` | `musictify-library` | SQLite access (WAL + FTS5), migrations, parallel scanner, metadata normalizer |
-| `crates/downloader` | `musictify-downloader` | `yt-dlp` sidecar manager, persistent queue, strict URL validator, filename sanitizer |
-| `crates/sync` | `musictify-sync` | YT Music cookie session auth (experimental), incremental playlist sync |
-| `crates/stats` | `musictify-stats` | Play event recording, time summaries, top charts, Smart Shuffle algorithm |
-| `crates/platform` | `musictify-platform` | OS media keys (SMTC on Windows / MPRIS on Linux), system tray, OS Keyring |
-| `crates/ui` | `musictify-ui` | Desktop app (`musictify` binary) and UI components (Iced + Mica spike; CLI MVP) |
+| `crates/core` | `rustune-core` | Domain models, shared traits, configuration, error types (`CoreError`) |
+| `crates/audio` | `rustune-audio` | Decoder, output, lock-free ring buffer, queue manager, gapless, seek, ReplayGain |
+| `crates/library` | `rustune-library` | SQLite access (WAL + FTS5), migrations, parallel scanner, metadata normalizer |
+| `crates/downloader` | `rustune-downloader` | `yt-dlp` sidecar manager, persistent queue, strict URL validator, filename sanitizer |
+| `crates/sync` | `rustune-sync` | YT Music cookie session auth (experimental), incremental playlist sync |
+| `crates/stats` | `rustune-stats` | Play event recording, time summaries, top charts, Smart Shuffle algorithm |
+| `crates/platform` | `rustune-platform` | OS media keys (SMTC on Windows / MPRIS on Linux), system tray, OS Keyring |
+| `crates/ui` | `rustune-ui` | Desktop app (`rustune` binary) and UI components (Iced + Mica spike; CLI MVP) |
 
 ### Hard Dependency Rules
 
-- **`musictify-ui` may depend on all other crates.**
-- **`musictify-core`, `musictify-audio`, and `musictify-library` MUST NEVER depend on `musictify-ui`.**
-- **`musictify-audio` MUST NEVER depend on `tokio`.** The real-time audio thread communicates via a lock-free SPSC ring buffer (`ringbuf`) and lightweight command channel (`Play`, `Pause`, `SeekMs`, `SetVolume`, `Stop`).
+- **`rustune-ui` may depend on all other crates.**
+- **`rustune-core`, `rustune-audio`, and `rustune-library` MUST NEVER depend on `rustune-ui`.**
+- **`rustune-audio` MUST NEVER depend on `tokio`.** The real-time audio thread communicates via a lock-free SPSC ring buffer (`ringbuf`) and lightweight command channel (`Play`, `Pause`, `SeekMs`, `SetVolume`, `Stop`).
 
 ## 3. Security & Privacy Invariants
 
@@ -103,12 +103,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Run the MVP CLI binary
-cargo run -p musictify-ui --bin musictify -- doctor
-cargo run -p musictify-ui --bin musictify -- scan --root ./music --db ./library.db
-cargo run -p musictify-ui --bin musictify -- search --db ./library.db --query "lofi"
-cargo run -p musictify-ui --bin musictify -- stats --db ./library.db
-cargo run -p musictify-ui --bin musictify -- shuffle --db ./library.db --min-sep 3 --seed 42
-cargo run -p musictify-ui --bin musictify -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+cargo run -p rustune-ui --bin rustune -- doctor
+cargo run -p rustune-ui --bin rustune -- scan --root ./music --db ./library.db
+cargo run -p rustune-ui --bin rustune -- search --db ./library.db --query "lofi"
+cargo run -p rustune-ui --bin rustune -- stats --db ./library.db
+cargo run -p rustune-ui --bin rustune -- shuffle --db ./library.db --min-sep 3 --seed 42
+cargo run -p rustune-ui --bin rustune -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
 ```
 
 ## 9. Key Documentation

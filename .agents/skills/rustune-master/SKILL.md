@@ -1,11 +1,11 @@
 ---
-name: musictify-master
-description: Master guide for developing, reviewing, testing, and maintaining Musictify — the offline-first Rust music player with glassmorphism UI, isolated real-time audio engine, SQLite WAL/FTS5 library, yt-dlp sidecar downloader, and OS Keyring security. Use whenever working inside the Musictify repository.
+name: rustune-master
+description: Master guide for developing, reviewing, testing, and maintaining Rustune — the offline-first Rust music player with glassmorphism UI, isolated real-time audio engine, SQLite WAL/FTS5 library, yt-dlp sidecar downloader, and OS Keyring security. Use whenever working inside the Rustune repository.
 ---
 
-# Musictify Master Skill
+# Rustune Master Skill
 
-Musictify is an **offline-first, native Rust music player** (MIT License) targeting Windows 11 first (Linux post-v1.0) with a Spotify-like three-panel layout, OS-level glassmorphism (Mica/Acrylic), zero telemetry, and an optional YouTube Music downloader/importer powered by a verified `yt-dlp` sidecar.
+Rustune is an **offline-first, native Rust music player** (MIT License) targeting Windows 11 first (Linux post-v1.0) with a Spotify-like three-panel layout, OS-level glassmorphism (Mica/Acrylic), zero telemetry, and an optional YouTube Music downloader/importer powered by a verified `yt-dlp` sidecar.
 
 ## Canonical References
 
@@ -25,20 +25,20 @@ The Cargo workspace contains **8 crates** (edition `2021`, resolver `"2"`, MIT l
 
 | Crate | Path | Responsibility |
 |-------|------|----------------|
-| `musictify-core` | `crates/core` | Domain models (`Track`, `Playlist`, `PlayEvent`, `DownloadItem`, `AppConfig`, `UiThemeConfig`), traits (`LibraryStore`, `AudioPlayer`, `SecretStore`, `MediaController`), metadata normalizer (`F-20`), shared errors |
-| `musictify-audio` | `crates/audio` | Real-time playback abstractions, lock-free SPSC ring buffer (`ringbuf`), queue manager (`Play Next`, `Add to Queue`, reorder, `RepeatMode`), format detection, gapless/seek/ReplayGain |
-| `musictify-library` | `crates/library` | SQLite (`rusqlite` + bundled FTS5), WAL mode, versioned transactional migrations with backup, paginated queries, parallel `walkdir` + `rayon` scanner |
-| `musictify-downloader` | `crates/downloader` | `yt-dlp` sidecar argument builder/runner, strict URL allowlist, filename sanitization, SHA-256 verification, exponential backoff |
-| `musictify-sync` | `crates/sync` | Strict YouTube cookie domain filtering and experimental session management via `SecretStore` |
-| `musictify-stats` | `crates/stats` | Scrobble validity rules, play-time summaries, top charts, deterministic Smart Shuffle (`F-24`, `F-25`, `F-26`) |
-| `musictify-platform` | `crates/platform` | OS Keyring adapter (Windows Credential Manager / Linux Secret Service stub), media keys (SMTC/MPRIS hooks), tray state |
-| `musictify-ui` | `crates/ui` | Desktop UI shell / MVP CLI (`musictify`), glassmorphism/WCAG AA theme tokens, `PerformanceMonitor` |
+| `rustune-core` | `crates/core` | Domain models (`Track`, `Playlist`, `PlayEvent`, `DownloadItem`, `AppConfig`, `UiThemeConfig`), traits (`LibraryStore`, `AudioPlayer`, `SecretStore`, `MediaController`), metadata normalizer (`F-20`), shared errors |
+| `rustune-audio` | `crates/audio` | Real-time playback abstractions, lock-free SPSC ring buffer (`ringbuf`), queue manager (`Play Next`, `Add to Queue`, reorder, `RepeatMode`), format detection, gapless/seek/ReplayGain |
+| `rustune-library` | `crates/library` | SQLite (`rusqlite` + bundled FTS5), WAL mode, versioned transactional migrations with backup, paginated queries, parallel `walkdir` + `rayon` scanner |
+| `rustune-downloader` | `crates/downloader` | `yt-dlp` sidecar argument builder/runner, strict URL allowlist, filename sanitization, SHA-256 verification, exponential backoff |
+| `rustune-sync` | `crates/sync` | Strict YouTube cookie domain filtering and experimental session management via `SecretStore` |
+| `rustune-stats` | `crates/stats` | Scrobble validity rules, play-time summaries, top charts, deterministic Smart Shuffle (`F-24`, `F-25`, `F-26`) |
+| `rustune-platform` | `crates/platform` | OS Keyring adapter (Windows Credential Manager / Linux Secret Service stub), media keys (SMTC/MPRIS hooks), tray state |
+| `rustune-ui` | `crates/ui` | Desktop UI shell / MVP CLI (`rustune`), glassmorphism/WCAG AA theme tokens, `PerformanceMonitor` |
 
 **Hard dependency rules (enforced in review and CI):**
-- `musictify-ui` may depend on any workspace crate.
-- `musictify-core`, `musictify-audio`, and `musictify-library` **MUST NEVER** depend on `musictify-ui`.
-- `musictify-core` **MUST NEVER** depend on `tokio`, `rusqlite`, `cpal`, or any platform/network crate.
-- `musictify-audio` **MUST NEVER** depend on `tokio`.
+- `rustune-ui` may depend on any workspace crate.
+- `rustune-core`, `rustune-audio`, and `rustune-library` **MUST NEVER** depend on `rustune-ui`.
+- `rustune-core` **MUST NEVER** depend on `tokio`, `rusqlite`, `cpal`, or any platform/network crate.
+- `rustune-audio` **MUST NEVER** depend on `tokio`.
 - Keep changes minimal and scoped to the owning crate(s).
 
 ---
@@ -62,12 +62,12 @@ cargo deny check
 cargo audit
 
 # MVP CLI smoke commands
-cargo run -p musictify-ui --bin musictify -- doctor
-cargo run -p musictify-ui --bin musictify -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
-cargo run -p musictify-ui --bin musictify -- scan --root <MUSIC_DIR> --db library.db
-cargo run -p musictify-ui --bin musictify -- search --db library.db --query "<PREFIX>" --limit 20
-cargo run -p musictify-ui --bin musictify -- stats --db library.db
-cargo run -p musictify-ui --bin musictify -- shuffle --db library.db --min-sep 3 --seed 42
+cargo run -p rustune-ui --bin rustune -- doctor
+cargo run -p rustune-ui --bin rustune -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+cargo run -p rustune-ui --bin rustune -- scan --root <MUSIC_DIR> --db library.db
+cargo run -p rustune-ui --bin rustune -- search --db library.db --query "<PREFIX>" --limit 20
+cargo run -p rustune-ui --bin rustune -- stats --db library.db
+cargo run -p rustune-ui --bin rustune -- shuffle --db library.db --min-sep 3 --seed 42
 ```
 
 Environment setup for fresh VMs/collaborators is declared in `.agents/environment.json`.
@@ -82,7 +82,7 @@ Stutter tolerance is **0** — even while downloading 3 tracks in parallel and b
 - **Lock-free communication.** Transfer PCM samples via lock-free SPSC ring buffer (`ringbuf::HeapRb<f32>`) and control signals via lightweight command channels (`Play`, `Pause`, `SeekMs`, `SetVolume`, `Stop`).
 - **Zero allocation / zero I/O in callback.** Never lock a mutex, query SQLite, touch disk, log heavily, or hit the network from the real-time audio callback.
 - **Track underruns.** Increment an atomic/lock-free underrun counter so stutter regressions are measurable in tests and benchmarks.
-- **Headless safety.** Keep tests and `musictify-audio` usable without physical soundcard hardware / ALSA headers.
+- **Headless safety.** Keep tests and `rustune-audio` usable without physical soundcard hardware / ALSA headers.
 
 ---
 

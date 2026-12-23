@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Core error type shared across Musictify crates.
+/// Core error type shared across Rustune crates.
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("item not found: {0}")]
@@ -25,5 +25,5 @@ pub enum CoreError {
     Io(#[from] std::io::Error),
 }
 
-/// Convenience result alias for `musictify-core`.
+/// Convenience result alias for `rustune-core`.
 pub type CoreResult<T> = Result<T, CoreError>;

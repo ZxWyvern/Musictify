@@ -1,9 +1,9 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use musictify_core::normalizer::{normalize_artist_name, split_artists};
-use musictify_core::Track;
 use rayon::prelude::*;
+use rustune_core::normalizer::{normalize_artist_name, split_artists};
+use rustune_core::Track;
 use uuid::Uuid;
 use walkdir::WalkDir;
 

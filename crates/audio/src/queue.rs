@@ -1,7 +1,7 @@
 //! Playback queue manager supporting Play Next, Add to Queue, reordering,
 //! item removal, and `RepeatMode::{Off, All, One}`.
 
-use musictify_core::model::{RepeatMode, Track};
+use rustune_core::model::{RepeatMode, Track};
 
 /// Stateful playback queue with deterministic cursor management.
 #[derive(Debug, Clone)]

@@ -1,16 +1,16 @@
 [package]
-name = "musictify-ui"
+name = "rustune-ui"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Musictify glassmorphism theme engine, WCAG AA contrast helpers, and MVP CLI binary."
+description = "Rustune glassmorphism theme engine, WCAG AA contrast helpers, and MVP CLI binary."
 
 [[bin]]
-name = "musictify"
+name = "rustune"
 path = "src/main.rs"
 
 [[bin]]
-name = "musictify-gui"
+name = "rustune-gui"
 path = "src/gui_main.rs"
 required-features = ["gui"]
 
@@ -22,13 +22,13 @@ gui = ["dep:iced"]
 anyhow = { workspace = true }
 clap = { workspace = true }
 iced = { workspace = true, optional = true }
-musictify-audio = { workspace = true }
-musictify-core = { workspace = true }
-musictify-downloader = { workspace = true }
-musictify-library = { workspace = true }
-musictify-platform = { workspace = true }
-musictify-stats = { workspace = true }
-musictify-sync = { workspace = true }
+rustune-audio = { workspace = true }
+rustune-core = { workspace = true }
+rustune-downloader = { workspace = true }
+rustune-library = { workspace = true }
+rustune-platform = { workspace = true }
+rustune-stats = { workspace = true }
+rustune-sync = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

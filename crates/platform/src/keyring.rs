@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use musictify_core::error::{CoreError, CoreResult};
-use musictify_core::traits::SecretStore;
+use rustune_core::error::{CoreError, CoreResult};
+use rustune_core::traits::SecretStore;
 
 /// In-memory secret store intended for unit tests and headless runs.
 ///
@@ -66,7 +66,7 @@ pub struct SystemKeyringStore {
 
 impl Default for SystemKeyringStore {
     fn default() -> Self {
-        Self::new("com.zxwyvern.musictify")
+        Self::new("com.zxwyvern.rustune")
     }
 }
 
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn system_keyring_never_falls_back_to_plaintext() {
         let store = SystemKeyringStore::default();
-        assert_eq!(store.service_name(), "com.zxwyvern.musictify");
+        assert_eq!(store.service_name(), "com.zxwyvern.rustune");
 
         assert!(matches!(
             store.set_secret("token", "secret"),

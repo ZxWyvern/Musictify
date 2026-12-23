@@ -1,11 +1,11 @@
 [package]
-name = "musictify-platform"
+name = "rustune-platform"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "OS integration adapters (keyring, SMTC/MPRIS media controls, tray state) for Musictify."
+description = "OS integration adapters (keyring, SMTC/MPRIS media controls, tray state) for Rustune."
 
 [dependencies]
-musictify-core = { workspace = true }
+rustune-core = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }

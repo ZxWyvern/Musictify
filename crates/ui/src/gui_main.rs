@@ -1,11 +1,11 @@
-//! Entry point for the `musictify-gui` native desktop application (Iced 0.14).
+//! Entry point for the `rustune-gui` native desktop application (Iced 0.14).
 
-use musictify_ui::gui::MusictifyApp;
+use rustune_ui::gui::RustuneApp;
 
 fn main() -> iced::Result {
-    iced::application(MusictifyApp::new, MusictifyApp::update, MusictifyApp::view)
-        .title(MusictifyApp::title)
-        .theme(MusictifyApp::theme)
+    iced::application(RustuneApp::new, RustuneApp::update, RustuneApp::view)
+        .title(RustuneApp::title)
+        .theme(RustuneApp::theme)
         .window_size((1200.0, 760.0))
         .run()
 }

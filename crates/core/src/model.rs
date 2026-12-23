@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Represents a local audio track indexed in Musictify.
+/// Represents a local audio track indexed in Rustune.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     pub id: String,

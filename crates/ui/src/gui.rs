@@ -1,4 +1,4 @@
-//! Native Iced 0.14 desktop GUI shell for Musictify (PRD §3.3 & §5).
+//! Native Iced 0.14 desktop GUI shell for Rustune (PRD §3.3 & §5).
 //!
 //! Three-panel Spotify-style layout with translucent glassmorphism surfaces
 //! (`rgba(18, 18, 24, 0.65)` and `1px solid rgba(255, 255, 255, 0.10)`), ambient
@@ -13,11 +13,11 @@ use iced::widget::{
     button, column, container, row, scrollable, slider, text, text_input, Column, Row,
 };
 use iced::{Background, Border, Color, Element, Length, Task, Theme};
-use musictify_audio::{AudioCommand, AudioEngine, PlaybackState};
-use musictify_core::{AudioPlayer, RepeatMode, Track};
-use musictify_downloader::{sanitize_filename, validate_youtube_url};
-use musictify_library::{scan_directory, LibraryDb};
-use musictify_stats::{compute_summary, smart_shuffle, SmartShuffleConfig};
+use rustune_audio::{AudioCommand, AudioEngine, PlaybackState};
+use rustune_core::{AudioPlayer, RepeatMode, Track};
+use rustune_downloader::{sanitize_filename, validate_youtube_url};
+use rustune_library::{scan_directory, LibraryDb};
+use rustune_stats::{compute_summary, smart_shuffle, SmartShuffleConfig};
 
 use crate::theme::{needs_dark_scrim, parse_hex_rgb};
 
@@ -32,7 +32,7 @@ pub enum View {
     Formats,
 }
 
-/// Messages processed by [`MusictifyApp::update`].
+/// Messages processed by [`RustuneApp::update`].
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(View),
@@ -56,7 +56,7 @@ pub enum Message {
 }
 
 /// Root Iced application state.
-pub struct MusictifyApp {
+pub struct RustuneApp {
     db: LibraryDb,
     engine: AudioEngine,
     tracks: Vec<Track>,
@@ -77,13 +77,13 @@ pub struct MusictifyApp {
     url_validation_status: Option<(bool, String)>,
 }
 
-impl Default for MusictifyApp {
+impl Default for RustuneApp {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl MusictifyApp {
+impl RustuneApp {
     /// Initializes the GUI with an in-memory library seeded with sample tracks.
     pub fn new() -> Self {
         let db = LibraryDb::open_in_memory().expect("in-memory SQLite library should initialize");
@@ -118,8 +118,8 @@ impl MusictifyApp {
 
     pub fn title(&self) -> String {
         match self.current_track() {
-            Some(t) => format!("Musictify — {} ({})", t.title, t.artist),
-            None => "Musictify — Offline-First Music Player".to_string(),
+            Some(t) => format!("Rustune — {} ({})", t.title, t.artist),
+            None => "Rustune — Offline-First Music Player".to_string(),
         }
     }
 
@@ -394,7 +394,7 @@ impl MusictifyApp {
         };
 
         let content = column![
-            text("Musictify").size(20),
+            text("Rustune").size(20),
             text("Iced + Mica · v0.1 MVP")
                 .size(11)
                 .color(Color::from_rgb8(161, 161, 170)),

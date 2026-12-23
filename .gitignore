@@ -13,7 +13,7 @@
 *.sqlite-shm
 *.bak.*
 
-# Musictify portable backup bundles
+# Rustune portable backup bundles
 *.musicbak
 
 # Secrets and local environment overrides

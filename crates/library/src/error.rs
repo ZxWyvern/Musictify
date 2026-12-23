@@ -13,7 +13,7 @@ pub enum LibraryError {
     Migration { version: u32, message: String },
 
     #[error("core error: {0}")]
-    Core(#[from] musictify_core::CoreError),
+    Core(#[from] rustune_core::CoreError),
 
     #[error("invalid path: {0}")]
     InvalidPath(String),
