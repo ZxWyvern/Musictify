@@ -79,6 +79,12 @@ cargo run -p rustune-ui --bin rustune -- restore --bundle ./rustune-backup.music
 
 # Validate a YouTube / YouTube Music URL and preview its sanitized filename
 cargo run -p rustune-ui --bin rustune -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+
+# Check GitHub Releases for a newer Rustune version (requires --online)
+cargo run -p rustune-ui --bin rustune -- check-update --online
+
+# Uninstall user-scoped Rustune binaries, shortcuts & registry entry (keeps data by default)
+cargo run -p rustune-ui --bin rustune -- uninstall --yes
 ```
 
 ---
@@ -91,12 +97,12 @@ Rustune is organized as an **8-crate Cargo workspace** keeping the core portable
 | --- | --- |
 | `rustune-core` | Domain models, shared traits, configuration, error types |
 | `rustune-audio` | `symphonia 0.6` decoder, optional `cpal 0.18` `PlaybackThread`, lock-free `ringbuf`, queue (**no `tokio`**) |
-| `rustune-library` | SQLite (`rusqlite` + WAL + FTS5, migrations v1–v2), `lofty 0.26` scanner, `.m3u8` & `.musicbak` |
+| `rustune-library` | SQLite (`rusqlite` + WAL + FTS5, migrations v1–v3), `lofty 0.26` scanner, `.m3u8` & `.musicbak` |
 | `rustune-downloader` | `yt-dlp` `SidecarManager`, strict URL validator, filename sanitizer, 3-parallel persistent queue |
 | `rustune-sync` | Experimental YT Music cookie auth & incremental playlist sync |
 | `rustune-stats` | Play history, time summaries, top charts, Listening Clock & Streak, Smart Shuffle |
 | `rustune-platform` | OS media keys (SMTC/MPRIS), tray, OS Keyring (zero plaintext fallback) |
-| `rustune-ui` | `rustune` CLI binary and optional `rustune-gui` (`iced 0.14`) desktop app |
+| `rustune-ui` | `rustune` CLI binary, `rustune-gui` (`iced 0.14`) desktop app, synced lyrics, self-updater, install wizard |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`CONTEXT.md`](CONTEXT.md) for diagrams and enforced invariants.
 

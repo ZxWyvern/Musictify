@@ -31,7 +31,7 @@ Non-goals before `v1.0`: streaming/online catalog service, redistribution/sharin
 | --- | --- | --- |
 | `crates/core` | `rustune-core` | Domain models, shared traits, configuration, error types (`CoreError`) |
 | `crates/audio` | `rustune-audio` | `symphonia 0.6` decoder, optional `cpal 0.18` `PlaybackThread`, lock-free `ringbuf`, queue, gapless, seek |
-| `crates/library` | `rustune-library` | SQLite (`rusqlite` + WAL + FTS5, migrations v1–v2), `lofty 0.26` scanner (with `genre`), `.m3u8`, `.musicbak` |
+| `crates/library` | `rustune-library` | SQLite (`rusqlite` + WAL + FTS5, migrations v1–v3), `lofty 0.26` scanner (with `genre`), `.m3u8`, `.musicbak` |
 | `crates/downloader` | `rustune-downloader` | `yt-dlp` `SidecarManager`, 3-parallel persistent queue, strict URL validator, filename sanitizer |
 | `crates/sync` | `rustune-sync` | YT Music cookie session auth (experimental), incremental playlist sync |
 | `crates/stats` | `rustune-stats` | Play event recording, time summaries, top charts, Listening Clock & Streak, Smart Shuffle |
@@ -116,6 +116,8 @@ cargo run -p rustune-ui --bin rustune -- import-m3u8 --db ./library.db --file ./
 cargo run -p rustune-ui --bin rustune -- backup --db ./library.db --out ./rustune-backup.musicbak
 cargo run -p rustune-ui --bin rustune -- restore --bundle ./rustune-backup.musicbak --db ./library-restored.db
 cargo run -p rustune-ui --bin rustune -- validate-url "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+cargo run -p rustune-ui --bin rustune -- check-update --online
+cargo run -p rustune-ui --bin rustune -- uninstall --yes
 ```
 
 ## 8. Key Documentation

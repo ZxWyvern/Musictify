@@ -107,6 +107,7 @@ PRAGMA foreign_keys = ON;
 - **`playlists`**: `id`, `name`, `description`, `cover_path`, `source_type` (`custom` | `yt_sync` | `auto`), `yt_playlist_id`, `last_synced_at`
 - **`playlist_tracks`**: `playlist_id`, `track_id`, `position`, `added_at`
 - **`play_history`**: `id`, `track_id`, `played_at`, `listened_ms`, `completed`, `skipped`
+- **`track_lyrics`**: `track_id`, `synced_lrc`, `plain_lyrics`, `source`, `fetched_at_ms` (offline-first lyrics cache, migration v3)
 - **`download_queue`**: `id`, `yt_url`, `yt_video_id`, `target_playlist_id`, `status`, `progress_pct`, `retry_count`
 - **`schema_meta`**: `version`, `applied_at`
 - **`tracks_fts`**: FTS5 virtual table indexing `title`, `artist`, `album`, and `genre` for `< 20 ms` target (`< 50 ms` pass) prefix search across 15,000+ tracks.
@@ -129,11 +130,12 @@ PRAGMA foreign_keys = ON;
 
 ## 4. Security Boundaries
 
-- **External process execution:** `yt-dlp` is invoked via `tokio::process::Command` with separate `.arg(...)` arguments — never `sh -c` or `cmd /C`.
-- **URL allowlist:** Only `https://` URLs targeting official YouTube / YouTube Music hosts pass validation.
+- **External process execution:** `yt-dlp`, `curl`, `tar`, and OS shortcut/registry tools are invoked via `Command` with separate `.arg(...)` arguments — never `sh -c` or `cmd /C`.
+- **Verified self-update:** In-app updates download official GitHub Release archives over HTTPS (`--proto =https`) and verify against `SHA256SUMS.txt` before replacing binaries (with `.bak` rollback).
+- **URL allowlist:** Only `https://` URLs targeting official YouTube / YouTube Music hosts pass downloader validation; release links are restricted to `https://github.com/ZxWyvern/Rustune/releases/`.
 - **Physical filenames:** Use `yt_video_id` or content hash, never raw track titles; title sanitizers strip `..`, `/`, `\`, control characters, and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
 - **Credentials:** OS Keyring only (`keyring` crate). Cookies are scoped strictly to `music.youtube.com` and `.youtube.com`. No plaintext fallback is permitted.
-- **Offline Strict mode:** Disables all outbound network activity across `downloader`, `sync`, and optional enrichment.
+- **Offline Strict mode:** Disables all outbound network activity across `downloader`, `sync`, `lyrics` (`LRCLIB`), `updater`, and optional enrichment.
 
 ---
 
