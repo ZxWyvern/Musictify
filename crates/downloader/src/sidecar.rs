@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::process::Command;
 
@@ -119,10 +121,36 @@ fn quiet_command(binary: &Path) -> Command {
     Command::new(binary)
 }
 
-/// Runs the `yt-dlp` binary directly with argv execution (no shell).
+/// Default per-invocation timeout for `yt-dlp` subprocesses (5 minutes).
+pub const DEFAULT_YTDLP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Runs the `yt-dlp` binary directly with argv execution (no shell) and a
+/// bounded timeout, killing the child process if it stalls.
 pub async fn run_yt_dlp(binary: &Path, args: &YtDlpArgs) -> Result<YtDlpOutput, DownloadError> {
+    run_yt_dlp_with_timeout(binary, args, DEFAULT_YTDLP_TIMEOUT).await
+}
+
+/// Runs `yt-dlp` with an explicit execution timeout.
+pub async fn run_yt_dlp_with_timeout(
+    binary: &Path,
+    args: &YtDlpArgs,
+    timeout: Duration,
+) -> Result<YtDlpOutput, DownloadError> {
     let argv = args.build();
-    let output = quiet_command(binary).args(&argv).output().await?;
+    let mut cmd = quiet_command(binary);
+    cmd.args(&argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = cmd.spawn()?;
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| DownloadError::ProcessFailed {
+            code: None,
+            stderr: format!("yt-dlp timed out after {}s", timeout.as_secs()),
+        })??;
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

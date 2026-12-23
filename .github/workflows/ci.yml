@@ -54,26 +54,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install cargo-deny and cargo-audit (graceful setup)
+      - name: Install cargo-deny and cargo-audit
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny,cargo-audit
-        continue-on-error: true
 
       - name: Verify cargo-deny (licenses, advisories, bans, sources)
-        run: |
-          if command -v cargo-deny >/dev/null 2>&1; then
-            cargo deny check
-          else
-            echo "::warning::cargo-deny is not installed; skipping license/supply-chain check."
-          fi
+        run: cargo deny check
 
       - name: Verify cargo-audit (RustSec advisories)
-        run: |
-          if [ -f Cargo.lock ] && command -v cargo-audit >/dev/null 2>&1; then
-            cargo audit
-          elif [ ! -f Cargo.lock ]; then
-            echo "::notice::Cargo.lock not committed yet; skipping cargo-audit."
-          else
-            echo "::warning::cargo-audit is not installed; skipping RustSec check."
-          fi
+        run: cargo audit

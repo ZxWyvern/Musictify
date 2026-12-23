@@ -65,8 +65,8 @@ impl Default for QueueConfig {
             max_retries: 3,
             backoff_base_ms: 500,
             backoff_max_ms: 15_000,
-            offline_strict: false,
-            consent_accepted: true,
+            offline_strict: true,
+            consent_accepted: false,
         }
     }
 }
@@ -152,6 +152,11 @@ impl DownloadQueueWorker {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
+    /// Clears a prior cancellation signal before starting a new batch.
+    pub fn reset_cancel(&self) {
+        self.cancelled.store(false, Ordering::Relaxed);
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
@@ -198,6 +203,7 @@ impl DownloadQueueWorker {
             let exec = Arc::clone(&executor);
             let paused = Arc::clone(&self.paused);
             let cancelled = Arc::clone(&self.cancelled);
+            let seen_ids = Arc::clone(&self.seen_ids);
             let cfg = self.config;
 
             set.spawn(async move {
@@ -253,6 +259,9 @@ impl DownloadQueueWorker {
                         }
                     }
                 }
+
+                // Allow failed jobs to be re-enqueued later on retry.
+                seen_ids.lock().await.remove(&job.video_id);
 
                 DownloadJobResult {
                     video_id: job.video_id,
