@@ -416,6 +416,8 @@ impl LibraryDb {
                 (id, url, target_filename, status_json, attempts, progress, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
+                 url = excluded.url,
+                 target_filename = excluded.target_filename,
                  status_json = excluded.status_json,
                  attempts = excluded.attempts,
                  progress = excluded.progress,
@@ -430,6 +432,48 @@ impl LibraryDb {
                 item.created_at_ms,
                 item.updated_at_ms
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists persisted download queue items ordered newest-first (`F-13`).
+    pub fn list_download_queue(&self) -> Result<Vec<DownloadItem>, LibraryError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, url, target_filename, status_json, attempts, progress, created_at_ms, updated_at_ms
+             FROM download_queue
+             ORDER BY created_at_ms DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let status_json: String = row.get(3)?;
+            let attempts: i64 = row.get(4)?;
+            let progress: f64 = row.get(5)?;
+            let status =
+                serde_json::from_str(&status_json).unwrap_or(rustune_core::DownloadStatus::Queued);
+            Ok(DownloadItem {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                target_filename: row.get(2)?,
+                status,
+                attempts: attempts.max(0) as u32,
+                progress: progress as f32,
+                created_at_ms: row.get(6)?,
+                updated_at_ms: row.get(7)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    /// Removes completed entries from `download_queue`.
+    pub fn clear_completed_downloads(&self) -> Result<(), LibraryError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM download_queue WHERE status_json LIKE '%\"completed\"%'",
+            [],
         )?;
         Ok(())
     }
@@ -511,6 +555,53 @@ impl LibraryDb {
                  source = excluded.source,
                  fetched_at_ms = excluded.fetched_at_ms",
             params![track_id, synced_lrc, plain_lyrics, source, fetched_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Looks up an existing track by its YouTube video ID (`F-14` deduplication).
+    pub fn find_track_by_yt_video_id(
+        &self,
+        yt_video_id: &str,
+    ) -> Result<Option<Track>, LibraryError> {
+        let trimmed = yt_video_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock_conn()?;
+        let track = conn
+            .query_row(
+                "SELECT id, title, artist, album, file_path, duration_ms,
+                        file_size_bytes, modified_at_ms, format, content_hash, added_at_ms, genre
+                 FROM tracks
+                 WHERE yt_video_id = ?1",
+                params![trimmed],
+                row_to_track,
+            )
+            .optional()?;
+        match track {
+            Some(mut t) => {
+                t.artists = load_track_artists(&conn, &t.id)?;
+                Ok(Some(t))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Associates a YouTube video ID with an indexed track for future deduplication.
+    pub fn set_track_yt_video_id(
+        &self,
+        track_id: &str,
+        yt_video_id: &str,
+    ) -> Result<(), LibraryError> {
+        let trimmed = yt_video_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE tracks SET yt_video_id = ?2 WHERE id = ?1",
+            params![track_id, trimmed],
         )?;
         Ok(())
     }

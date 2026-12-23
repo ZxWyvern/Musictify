@@ -15,7 +15,9 @@ pub use backup::{export_musicbak, import_musicbak, BackupManifest, MUSICBAK_FORM
 pub use db::{LibraryDb, Migration, MIGRATIONS};
 pub use error::LibraryError;
 pub use m3u8::{export_m3u8, match_m3u8_to_library, parse_m3u8, M3u8Entry, M3u8ImportReport};
-pub use metadata::{read_audio_metadata, read_yt_dlp_sidecar_metadata, AudioMetadata};
+pub use metadata::{
+    read_audio_metadata, read_yt_dlp_sidecar_metadata, write_audio_metadata, AudioMetadata,
+};
 pub use repo::TrackLyrics;
 pub use scanner::{scan_directory, ScanSummary, SUPPORTED_EXTENSIONS};
 
@@ -52,13 +54,20 @@ mod tests {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("library.db");
         let db = LibraryDb::open(&db_path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
 
         let mut track = sample_track("t1", "One More Time", "Daft Punk", "daft.flac");
         track.genre = Some("Electronic".to_string());
         db.upsert_track(&track).unwrap();
         let loaded = db.list_tracks(0, 10).unwrap();
         assert_eq!(loaded[0].genre.as_deref(), Some("Electronic"));
+
+        db.set_track_yt_video_id("t1", "FGBhQbmPwH8").unwrap();
+        let deduped = db
+            .find_track_by_yt_video_id("FGBhQbmPwH8")
+            .unwrap()
+            .expect("track by yt_video_id");
+        assert_eq!(deduped.id, "t1");
 
         db.upsert_track_lyrics(
             "t1",
@@ -76,19 +85,19 @@ mod tests {
         assert_eq!(cached.source, "lrclib");
 
         let bad_migration = [Migration {
-            version: 4,
+            version: 5,
             sql: "INVALID SQL SYNTAX THAT MUST FAIL;",
         }];
         let err = db.run_migrations(&bad_migration);
         assert!(err.is_err());
 
-        let backup_path = Path::new(&format!("{}.bak.4", db_path.display())).to_path_buf();
+        let backup_path = Path::new(&format!("{}.bak.5", db_path.display())).to_path_buf();
         assert!(
             backup_path.exists(),
             "expected migration backup at {}",
             backup_path.display()
         );
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
     }
 
     #[test]

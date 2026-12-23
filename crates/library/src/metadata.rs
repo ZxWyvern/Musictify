@@ -8,10 +8,10 @@
 use std::fs;
 use std::path::Path;
 
-use lofty::config::ParseOptions;
+use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, Tag, TagExt};
 
 /// Extracted metadata fields from an audio file on disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -107,6 +107,44 @@ pub fn read_yt_dlp_sidecar_metadata(audio_path: &Path) -> Option<AudioMetadata> 
         duration_ms,
         has_cover_art: false,
     })
+}
+
+/// Writes `title`, `artist`, `album`, and `genre` tags into `path` using `lofty` (F-15).
+///
+/// Preserves any existing tag container on the file when possible, or creates
+/// the file type's primary tag type when none exists yet.
+pub fn write_audio_metadata(path: &Path, meta: &AudioMetadata) -> Result<(), String> {
+    let probe = Probe::open(path)
+        .map_err(|err| format!("Could not open {} for tagging: {err}", path.display()))?
+        .options(ParseOptions::new().read_properties(false).read_tags(true));
+    let mut tagged_file = probe
+        .read()
+        .map_err(|err| format!("Could not parse {} for tagging: {err}", path.display()))?;
+
+    let tag_type = tagged_file.primary_tag_type();
+    if tagged_file.primary_tag().is_none() {
+        tagged_file.insert_tag(Tag::new(tag_type));
+    }
+
+    let Some(tag) = tagged_file.primary_tag_mut() else {
+        return Err(format!("No writable tag container for {}", path.display()));
+    };
+
+    if let Some(title) = meta.title.as_deref().filter(|s| !s.trim().is_empty()) {
+        tag.set_title(title.trim().to_string());
+    }
+    if let Some(artist) = meta.artist.as_deref().filter(|s| !s.trim().is_empty()) {
+        tag.set_artist(artist.trim().to_string());
+    }
+    if let Some(album) = meta.album.as_deref().filter(|s| !s.trim().is_empty()) {
+        tag.set_album(album.trim().to_string());
+    }
+    if let Some(genre) = meta.genre.as_deref().filter(|s| !s.trim().is_empty()) {
+        tag.set_genre(genre.trim().to_string());
+    }
+
+    tag.save_to_path(path, WriteOptions::default())
+        .map_err(|err| format!("Could not save tags to {}: {err}", path.display()))
 }
 
 fn non_empty_trimmed(val: impl AsRef<str>) -> Option<String> {
