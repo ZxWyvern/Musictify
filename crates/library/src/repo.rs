@@ -134,6 +134,73 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Renames a playlist. The trimmed name must be non-empty.
+    pub fn rename_playlist(&self, playlist_id: &str, name: &str) -> Result<(), LibraryError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(LibraryError::Core(CoreError::StorageError(
+                "playlist name must not be empty".to_string(),
+            )));
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE playlists SET name = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![playlist_id, trimmed, now_epoch_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a playlist and its membership rows (tracks stay in the library).
+    pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), LibraryError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+        conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        Ok(())
+    }
+
+    /// Removes one track from a playlist without deleting it from the library.
+    pub fn remove_track_from_playlist(
+        &self,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> Result<(), LibraryError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id],
+        )?;
+        conn.execute(
+            "UPDATE playlists SET updated_at_ms = ?2 WHERE id = ?1",
+            params![playlist_id, now_epoch_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a track from the library index and every playlist, history, and
+    /// artist row that references it. The audio file on disk is never touched.
+    pub fn delete_track(&self, track_id: &str) -> Result<(), LibraryError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE track_id = ?1",
+            params![track_id],
+        )?;
+        tx.execute(
+            "DELETE FROM play_history WHERE track_id = ?1",
+            params![track_id],
+        )?;
+        tx.execute(
+            "DELETE FROM track_artists WHERE track_id = ?1",
+            params![track_id],
+        )?;
+        tx.execute("DELETE FROM tracks WHERE id = ?1", params![track_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Lists all playlists with their ordered `track_ids`.
     pub fn list_playlists(&self) -> Result<Vec<Playlist>, LibraryError> {
         let conn = self.lock_conn()?;
@@ -335,6 +402,13 @@ impl LibraryStore for LibraryDb {
     fn enqueue_download(&self, item: &DownloadItem) -> CoreResult<()> {
         self.enqueue_download(item).map_err(map_err)
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn map_err(err: LibraryError) -> CoreError {

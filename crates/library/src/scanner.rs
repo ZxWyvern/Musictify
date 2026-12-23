@@ -11,7 +11,7 @@ use crate::db::LibraryDb;
 use crate::error::LibraryError;
 
 /// Audio extensions indexed by the parallel folder scanner.
-pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "opus", "m4a", "ogg"];
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "opus", "m4a", "ogg", "webm"];
 
 /// Summary returned by [`scan_directory`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

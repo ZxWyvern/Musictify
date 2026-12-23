@@ -140,6 +140,12 @@ pub struct PcmRingConsumer {
 }
 
 impl PcmRingConsumer {
+    /// Discards all buffered samples without allocating or blocking (used on seek/track switch).
+    #[inline]
+    pub fn discard_all(&mut self) -> usize {
+        self.inner.clear()
+    }
+
     /// Pops samples into `out` without allocating or blocking.
     ///
     /// Returns the number of samples actually read. If the buffer cannot fill

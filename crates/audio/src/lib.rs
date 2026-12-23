@@ -4,6 +4,7 @@
 //! Strictly isolated from `tokio` and `rustune-ui`.
 
 pub mod decoder;
+pub mod dsp;
 pub mod engine;
 #[cfg(feature = "hardware-audio")]
 pub mod output;
@@ -12,6 +13,7 @@ pub mod queue;
 pub mod ring;
 
 pub use decoder::{DecodedTrackInfo, SymphoniaDecoder};
+pub use dsp::{flush_denormal, perceptual_gain, GainSmoother, HermiteResampler};
 pub use engine::{AudioCommand, AudioEngine, AudioFormat, PlaybackState};
 #[cfg(feature = "hardware-audio")]
 pub use output::CpalAudioOutput;

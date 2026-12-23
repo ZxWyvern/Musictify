@@ -151,6 +151,48 @@ mod tests {
     }
 
     #[test]
+    fn playlist_rename_delete_and_track_removal() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.upsert_track(&sample_track("t1", "Song A", "Artist A", "a.mp3"))
+            .unwrap();
+        db.upsert_track(&sample_track("t2", "Song B", "Artist B", "b.mp3"))
+            .unwrap();
+        db.create_playlist(&Playlist {
+            id: "p1".into(),
+            name: "Old".into(),
+            description: None,
+            source: PlaylistSource::Local,
+            track_ids: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+        db.add_track_to_playlist("p1", "t1").unwrap();
+        db.add_track_to_playlist("p1", "t2").unwrap();
+
+        db.rename_playlist("p1", "  New Name  ").unwrap();
+        assert_eq!(db.list_playlists().unwrap()[0].name, "New Name");
+        assert!(db.rename_playlist("p1", "   ").is_err());
+
+        db.remove_track_from_playlist("p1", "t1").unwrap();
+        assert_eq!(db.list_playlists().unwrap()[0].track_ids, vec!["t2"]);
+        assert_eq!(db.list_tracks(0, 10).unwrap().len(), 2);
+
+        db.delete_track("t2").unwrap();
+        assert_eq!(db.list_tracks(0, 10).unwrap().len(), 1);
+        assert!(db.list_playlists().unwrap()[0].track_ids.is_empty());
+        assert!(db
+            .search_tracks("Song", 10)
+            .unwrap()
+            .iter()
+            .all(|t| t.id != "t2"));
+
+        db.delete_playlist("p1").unwrap();
+        assert!(db.list_playlists().unwrap().is_empty());
+        assert_eq!(db.list_tracks(0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
     fn incremental_scanner_indexes_supported_formats_and_skips_unchanged() {
         let dir = tempdir().unwrap();
         let root = dir.path();

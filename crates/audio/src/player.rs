@@ -16,14 +16,15 @@ use std::time::Duration;
 use rustune_core::error::{CoreError, CoreResult};
 
 use crate::decoder::SymphoniaDecoder;
+use crate::dsp::HermiteResampler;
 use crate::engine::PlaybackState;
 use crate::ring::{split_pcm_ring, PcmRingMetrics};
 
 #[cfg(feature = "hardware-audio")]
 use crate::output::CpalAudioOutput;
 
-/// Default PCM ring capacity (~2 seconds of 48 kHz stereo `f32` audio).
-pub const DEFAULT_RING_CAPACITY_SAMPLES: usize = 48_000 * 2 * 2;
+/// Default PCM ring capacity (~3 seconds of 48 kHz stereo `f32` audio).
+pub const DEFAULT_RING_CAPACITY_SAMPLES: usize = 48_000 * 2 * 3;
 const DECODE_CHUNK_SAMPLES: usize = 2_048;
 
 const STATE_STOPPED: u8 = 0;
@@ -59,6 +60,10 @@ pub struct PlaybackSnapshot {
     pub underruns: u64,
     pub finished: bool,
     pub hardware_audio: bool,
+    pub source_sample_rate: u32,
+    pub output_sample_rate: u32,
+    pub channels: u8,
+    pub bit_matched: bool,
 }
 
 struct SharedState {
@@ -66,6 +71,9 @@ struct SharedState {
     position_ms: AtomicU64,
     duration_ms: AtomicU64,
     volume_bits: AtomicU32,
+    source_sample_rate: AtomicU32,
+    output_sample_rate: AtomicU32,
+    channels: AtomicU8,
     finished: AtomicBool,
     ring_metrics: PcmRingMetrics,
 }
@@ -77,6 +85,9 @@ impl SharedState {
             position_ms: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
+            source_sample_rate: AtomicU32::new(0),
+            output_sample_rate: AtomicU32::new(48_000),
+            channels: AtomicU8::new(2),
             finished: AtomicBool::new(false),
             ring_metrics,
         }
@@ -97,6 +108,8 @@ impl SharedState {
             STATE_PAUSED => PlaybackState::Paused,
             _ => PlaybackState::Stopped,
         };
+        let src_sr = self.source_sample_rate.load(Ordering::Relaxed);
+        let out_sr = self.output_sample_rate.load(Ordering::Relaxed);
         PlaybackSnapshot {
             state,
             position_ms: self.position_ms.load(Ordering::Relaxed),
@@ -105,6 +118,10 @@ impl SharedState {
             underruns: self.ring_metrics.underruns(),
             finished: self.finished.load(Ordering::Relaxed),
             hardware_audio: cfg!(feature = "hardware-audio"),
+            source_sample_rate: src_sr,
+            output_sample_rate: out_sr,
+            channels: self.channels.load(Ordering::Relaxed),
+            bit_matched: src_sr > 0 && src_sr == out_sr,
         }
     }
 }
@@ -179,28 +196,45 @@ impl Drop for PlaybackThread {
 fn worker_loop(
     rx: Receiver<PlaybackCommand>,
     mut producer: crate::ring::PcmRingProducer,
+    #[cfg_attr(feature = "hardware-audio", allow(unused_mut))]
     mut consumer: crate::ring::PcmRingConsumer,
     shared: Arc<SharedState>,
 ) {
     #[cfg(feature = "hardware-audio")]
-    let mut output: Option<CpalAudioOutput> = match CpalAudioOutput::start(consumer) {
+    let mut output: Option<CpalAudioOutput> = match CpalAudioOutput::start(
+        consumer,
+        f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)),
+    ) {
         Ok(out) => Some(out),
         Err(err) => {
             tracing::warn!(error = %err, "hardware audio unavailable; falling back to stopped");
             None
         }
     };
+
     #[cfg(feature = "hardware-audio")]
-    let _ = &mut consumer;
+    let (output_sample_rate, output_channels) = output
+        .as_ref()
+        .map(|o| (o.sample_rate.max(1), o.channels.max(1)))
+        .unwrap_or((48_000, 2));
+    #[cfg(not(feature = "hardware-audio"))]
+    let (output_sample_rate, output_channels) = (48_000u32, 2usize);
+
+    shared
+        .output_sample_rate
+        .store(output_sample_rate, Ordering::Relaxed);
 
     let mut decoder: Option<SymphoniaDecoder> = None;
     let mut decode_buf = vec![0.0f32; DECODE_CHUNK_SAMPLES];
+    let mut resampled_buf = Vec::<f32>::with_capacity(DECODE_CHUNK_SAMPLES * 2);
+    let mut resampler =
+        HermiteResampler::new(output_sample_rate, output_sample_rate, output_channels);
     let mut pending_start = 0usize;
     let mut pending_len = 0usize;
     let mut samples_pushed_since_seek = 0u64;
     let mut base_position_ms = 0u64;
-    let mut sample_rate = 48_000u32;
-    let mut channels = 2usize;
+    let mut sample_rate = output_sample_rate;
+    let mut channels = output_channels;
 
     #[cfg(not(feature = "hardware-audio"))]
     let mut drain_buf = vec![0.0f32; DECODE_CHUNK_SAMPLES];
@@ -220,13 +254,51 @@ fn worker_loop(
             }
         };
 
-        if let Some(cmd) = cmd_opt {
+        if let Some(mut cmd) = cmd_opt {
+            // Coalesce queued SeekMs / LoadAndPlay commands so rapid scrubbing
+            // jumps straight to the user's latest choice with zero stacked lag.
+            if matches!(
+                cmd,
+                PlaybackCommand::SeekMs(_) | PlaybackCommand::LoadAndPlay(_)
+            ) {
+                while let Ok(newer) = rx.try_recv() {
+                    match newer {
+                        PlaybackCommand::SeekMs(_) if matches!(cmd, PlaybackCommand::SeekMs(_)) => {
+                            cmd = newer;
+                        }
+                        PlaybackCommand::LoadAndPlay(_) => {
+                            cmd = newer;
+                        }
+                        PlaybackCommand::Shutdown => {
+                            cmd = PlaybackCommand::Shutdown;
+                            break;
+                        }
+                        other => {
+                            cmd = other;
+                            break;
+                        }
+                    }
+                }
+            }
+
             match cmd {
                 PlaybackCommand::LoadAndPlay(path) => match SymphoniaDecoder::open(&path) {
                     Ok(dec) => {
                         let info = dec.info();
                         sample_rate = info.sample_rate.max(1);
                         channels = info.channels.max(1);
+                        let target_sr = if cfg!(feature = "hardware-audio") {
+                            output_sample_rate
+                        } else {
+                            sample_rate
+                        };
+                        resampler.reset(sample_rate, target_sr, channels);
+                        shared
+                            .source_sample_rate
+                            .store(sample_rate, Ordering::Relaxed);
+                        shared
+                            .channels
+                            .store(channels.min(u8::MAX as usize) as u8, Ordering::Relaxed);
                         shared
                             .duration_ms
                             .store(info.duration_ms.unwrap_or(0), Ordering::Relaxed);
@@ -241,7 +313,12 @@ fn worker_loop(
                         shared.set_state(PlaybackState::Playing);
                         #[cfg(feature = "hardware-audio")]
                         if let Some(out) = &mut output {
+                            out.request_flush();
                             out.set_paused(false);
+                        }
+                        #[cfg(not(feature = "hardware-audio"))]
+                        {
+                            let _ = consumer.discard_all();
                         }
                     }
                     Err(err) => {
@@ -265,7 +342,12 @@ fn worker_loop(
                         shared.set_state(PlaybackState::Playing);
                         #[cfg(feature = "hardware-audio")]
                         if let Some(out) = &mut output {
+                            out.request_flush();
                             out.set_paused(false);
+                        }
+                        #[cfg(not(feature = "hardware-audio"))]
+                        {
+                            let _ = consumer.discard_all();
                         }
                     }
                 }
@@ -274,12 +356,26 @@ fn worker_loop(
                         if let Err(err) = dec.seek_ms(pos_ms) {
                             tracing::warn!(error = %err, pos_ms, "seek failed");
                         } else {
+                            let target_sr = if cfg!(feature = "hardware-audio") {
+                                output_sample_rate
+                            } else {
+                                sample_rate
+                            };
+                            resampler.reset(sample_rate, target_sr, channels);
                             pending_start = 0;
                             pending_len = 0;
                             samples_pushed_since_seek = 0;
                             base_position_ms = pos_ms;
                             shared.position_ms.store(pos_ms, Ordering::Relaxed);
                             shared.finished.store(false, Ordering::Relaxed);
+                            #[cfg(feature = "hardware-audio")]
+                            if let Some(out) = &mut output {
+                                out.request_flush();
+                            }
+                            #[cfg(not(feature = "hardware-audio"))]
+                            {
+                                let _ = consumer.discard_all();
+                            }
                         }
                     }
                 }
@@ -292,6 +388,10 @@ fn worker_loop(
                     shared
                         .volume_bits
                         .store(clamped.to_bits(), Ordering::Relaxed);
+                    #[cfg(feature = "hardware-audio")]
+                    if let Some(out) = &mut output {
+                        out.set_volume(clamped);
+                    }
                 }
                 PlaybackCommand::Stop => {
                     decoder = None;
@@ -305,6 +405,11 @@ fn worker_loop(
                     #[cfg(feature = "hardware-audio")]
                     if let Some(out) = &mut output {
                         out.set_paused(true);
+                        out.request_flush();
+                    }
+                    #[cfg(not(feature = "hardware-audio"))]
+                    {
+                        let _ = consumer.discard_all();
                     }
                 }
                 PlaybackCommand::Shutdown => break,
@@ -312,9 +417,9 @@ fn worker_loop(
             continue;
         }
 
-        // Decode and push PCM into the lock-free ring buffer while playing.
+        // Decode, resample (if needed), and push PCM into the lock-free ring buffer.
         if pending_start < pending_len {
-            let written = producer.push_slice(&decode_buf[pending_start..pending_len]);
+            let written = producer.push_slice(&resampled_buf[pending_start..pending_len]);
             pending_start += written;
             samples_pushed_since_seek += written as u64;
         } else if let Some(dec) = &mut decoder {
@@ -326,19 +431,21 @@ fn worker_loop(
                     #[cfg(feature = "hardware-audio")]
                     if let Some(out) = &mut output {
                         out.set_paused(true);
+                        out.request_flush();
+                    }
+                    #[cfg(not(feature = "hardware-audio"))]
+                    {
+                        let _ = consumer.discard_all();
                     }
                     continue;
                 }
                 Ok(n) => {
-                    let gain = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
-                    if (gain - 1.0).abs() > f32::EPSILON {
-                        for sample in &mut decode_buf[..n] {
-                            *sample *= gain;
-                        }
-                    }
+                    // Resample via 4-point cubic Hermite when track rate != DAC rate.
+                    // Volume smoothing & click-free fades run inside CpalAudioOutput callback.
+                    resampler.process(&decode_buf[..n], &mut resampled_buf);
                     pending_start = 0;
-                    pending_len = n;
-                    let written = producer.push_slice(&decode_buf[..n]);
+                    pending_len = resampled_buf.len();
+                    let written = producer.push_slice(&resampled_buf[..pending_len]);
                     pending_start += written;
                     samples_pushed_since_seek += written as u64;
                 }
@@ -351,8 +458,13 @@ fn worker_loop(
             }
         }
 
+        let active_rate = if cfg!(feature = "hardware-audio") {
+            output_sample_rate
+        } else {
+            sample_rate
+        };
         let frames = samples_pushed_since_seek / channels as u64;
-        let elapsed_ms = frames.saturating_mul(1000) / u64::from(sample_rate);
+        let elapsed_ms = frames.saturating_mul(1000) / u64::from(active_rate);
         shared.position_ms.store(
             base_position_ms.saturating_add(elapsed_ms),
             Ordering::Relaxed,

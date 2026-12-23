@@ -49,7 +49,7 @@ impl AudioFormat {
     pub fn from_extension(ext: &str) -> Option<Self> {
         let normalized = ext.trim().trim_start_matches('.').to_ascii_lowercase();
         match normalized.as_str() {
-            "opus" => Some(Self::Opus),
+            "opus" | "webm" => Some(Self::Opus),
             "mp3" => Some(Self::Mp3),
             "flac" => Some(Self::Flac),
             "m4a" => Some(Self::M4a),
