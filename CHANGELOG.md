@@ -5,6 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [0.2.1] - 2026-12-24
+
+### Added
+
+- **Listening DNA & Multi-Chart Analytics (`rustune-stats` & `rustune-ui`):**
+  - Added `compute_listening_analytics` (`crates/stats/src/analytics.rs`) with 14-day daily listening trends, week-over-week & today-vs-7d-avg percentage comparisons, completion vs quick-skip rates, library exploration coverage, time-of-day blocks, top artists, library codec mix, and personalized listener personas.
+  - Added five crisp vector SVG chart generators (`crates/ui/src/charts.rs`): 14-day area/line trend, stacked valid-plays-vs-quick-skips bars, 24h polar listening clock, period horizon comparison, and engagement/codec donut charts.
+  - Upgraded the *Listening* dashboard (`views_stats.rs`) and `960×780` SVG **Recap Card** (`recap.rs`) with persona spotlight badges, 5 KPI tiles, embedded charts, and responsive stacking on compact windows.
+
+### Performance & Memory Optimization
+
+- **Zero Idle CPU Spin:** Gated `window::frames()` in `rustune-gui` so redraws stop spinning at VSync when idle.
+- **Cached Stats, Icons & Sidebar Counts:** Added `StatsCacheSnapshot` (cleared when leaving the *Listening* tab and keyed by stable `target_hex()`), cached static `OnceLock<svg::Handle>` icon handles in `crates/ui/src/icons.rs`, in-memory `library_tracks_by_id` + precomputed artist/genre counts to remove per-frame SQLite queries, paginated `load_all_tracks` (>500 tracks), and bounded `ambient_color_cache`, `import_log`, `failed_lyrics_track_ids`, queue, and search lists.
+
+### Security & Reliability Hardening
+
+- **Core, Audio & Stats:** Added UTF-8 char/word boundaries in `core/normalizer.rs`; guarded `0 Hz` / `0`-sample / channel bounds / `seek_ms` overflow / non-finite PCM sanitization in `audio/decoder.rs`, `dsp.rs`, `output.rs`, and `player.rs`; aligned timestamp handling in `stats/summary.rs`; capped shuffle separation & avoided redundant `String` clones in `stats`.
+- **Storage, Downloader, Sync & Platform:** Hardened `.musicbak` staging (`Uuid` + `create_new` + `Drop` cleanup, `PRAGMA integrity_check`, Windows WAL handle rollback fix), `.m3u8` / scanner / reconcile path & symlink validation, `downloader` allowlist/port-443/device-name/template escaping & atomic sidecar staging, Netscape cookie filtering, and `Debug` redaction on `InMemorySecretStore` / `YtMusicSync`.
+- **UI, Updater & Installer:** Centralized bounded HTTPS `curl` & symlink/reparse checks (`crates/ui/src/net.rs`), enforced cross-platform Zip-Slip & Windows drive-prefix checks in `updater.rs`, hardened install/uninstall protected targets, moved session cookies to private `data_dir` `EphemeralCookieFile` (`0o600` on Unix + zero-and-delete `Drop`), bounded PNG decoding against decompression bombs, and documented `# Safety` / `#[deny(unsafe_op_in_unsafe_fn)]` in `window_blur.rs`.
+
+---
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
