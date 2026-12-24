@@ -469,13 +469,14 @@ fn validate_archive_listing(listing: &str) -> Result<(), String> {
         if entry.is_empty() {
             continue;
         }
-        if entry.starts_with('/')
-            || entry.starts_with('\\')
-            || entry.chars().any(|c| c.is_control())
+        let normalized = entry.replace('\\', "/");
+        let bytes = normalized.as_bytes();
+        let has_drive_prefix =
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if normalized.starts_with('/') || has_drive_prefix || entry.chars().any(|c| c.is_control())
         {
             return Err(format!("Unsafe archive entry path: {entry}"));
         }
-        let normalized = entry.replace('\\', "/");
         for comp in Path::new(&normalized).components() {
             match comp {
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
